@@ -1,0 +1,7 @@
+comment = 'MajorClust clustering of pgvector query results'
+default_version = '@CARGO_VERSION@'
+module_pathname = '$libdir/pg_major_clust'
+relocatable = true
+requires = 'vector'
+superuser = true
+trusted = false

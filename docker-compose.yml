@@ -1,0 +1,40 @@
+name: pg-major-clust
+
+services:
+  postgres:
+    image: pg-major-clust:dev-pg${PG_MAJOR:-19}
+    build:
+      context: .
+      target: dev
+      args:
+        PG_MAJOR: ${PG_MAJOR:-19}
+    environment:
+      POSTGRES_PASSWORD: majorclust
+      POSTGRES_DB: majorclust
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - .:/src
+      - target:/target
+      - pgdata:/var/lib/postgresql # each PostgreSQL major version has its own subdirectory
+    healthcheck:
+      # TCP, because the temporary server of the first start listens on the socket only
+      test: pg_isready -q -h 127.0.0.1 -U postgres -d majorclust
+      interval: 2s
+      retries: 30
+
+  embedder:
+    image: ollama/ollama:latest
+    ports:
+      - "127.0.0.1:11435:11434"
+    volumes:
+      - models:/root/.ollama
+    healthcheck:
+      test: ollama list
+      interval: 2s
+      retries: 30
+
+volumes:
+  target:
+  pgdata:
+  models:

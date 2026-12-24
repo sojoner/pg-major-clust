@@ -1,0 +1,394 @@
+//! MajorClust (Stein and Busch 2005, section 2.2) on centred cosine similarity.
+//!
+//! Pure Rust without PostgreSQL calls. Run the tests with:
+//! `rustc --edition 2024 --test src/cluster.rs -o /tmp/cluster_test && /tmp/cluster_test`
+
+/// Weights are integers, so sums do not depend on the order of the additions.
+const WEIGHT_SCALE: f64 = (1 << 20) as f64;
+/// A centred vector shorter than this contains only rounding errors.
+const MIN_LENGTH: f64 = 1e-6;
+const MAX_PASSES: usize = 200;
+const BLOCK_ROWS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    /// 1 is the largest cluster.
+    pub cluster_id: i32,
+    pub cluster_size: i32,
+    pub degree: i32,
+    pub attraction: f64,
+    /// `None` if the row has no edges.
+    pub share: Option<f64>,
+    /// The other cluster with the highest attraction, and that attraction.
+    pub next: Option<(i32, f64)>,
+}
+
+/// Neighbours of each row as `(row, weight)`. Symmetric.
+pub type Graph = Vec<Vec<(u32, i64)>>;
+
+/// Clusters the rows of `vectors`, a row-major matrix with `dim` columns.
+/// Calls `on_block` regularly, so that the caller can cancel the calculation.
+pub fn cluster(
+    mut vectors: Vec<f32>,
+    dim: usize,
+    threshold: f64,
+    max_neighbors: usize,
+    on_block: impl FnMut(),
+) -> Vec<Row> {
+    let identical = center(&mut vectors, dim);
+    let graph = neighbors(&vectors, dim, threshold as f32, max_neighbors, on_block);
+    let labels = match identical {
+        Some(labels) => labels,
+        None => relabel(&graph, &visit_order(graph.len())),
+    };
+    summarize(&graph, &labels)
+}
+
+/// Normalizes the rows, subtracts their mean and normalizes again.
+/// Zero vectors stay zero, so they get no edges.
+///
+/// If all non-zero rows are identical, centring leaves nothing to compare.
+/// Then the result contains the final labels: one cluster for these rows.
+fn center(vectors: &mut [f32], dim: usize) -> Option<Vec<u32>> {
+    let mut mean = vec![0f64; dim];
+    let mut nonzero = Vec::new();
+    for (i, row) in vectors.chunks_exact_mut(dim).enumerate() {
+        if normalize(row, 0.0) {
+            nonzero.push(i);
+            mean.iter_mut().zip(&*row).for_each(|(m, x)| *m += *x as f64);
+        }
+    }
+    let mut identical = true;
+    for &i in &nonzero {
+        let row = &mut vectors[i * dim..(i + 1) * dim];
+        for (x, m) in row.iter_mut().zip(&mean) {
+            *x = (*x as f64 - m / nonzero.len() as f64) as f32;
+        }
+        identical &= !normalize(row, MIN_LENGTH);
+    }
+    (identical && !nonzero.is_empty()).then(|| {
+        let mut labels: Vec<u32> = (0..(vectors.len() / dim) as u32).collect();
+        nonzero.iter().for_each(|&i| labels[i] = nonzero[0] as u32);
+        labels
+    })
+}
+
+/// Scales `row` to length 1. A row not longer than `min_length` becomes zero.
+fn normalize(row: &mut [f32], min_length: f64) -> bool {
+    let length = row.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    if length <= min_length {
+        row.fill(0.0);
+        return false;
+    }
+    row.iter_mut().for_each(|x| *x = (*x as f64 / length) as f32);
+    true
+}
+
+/// Compares each pair once. A row keeps its `k` strongest pairs, and an edge
+/// exists if one of the two rows kept it.
+pub fn neighbors(
+    vectors: &[f32],
+    dim: usize,
+    threshold: f32,
+    k: usize,
+    mut on_block: impl FnMut(),
+) -> Graph {
+    let n = vectors.len() / dim;
+    let row = |i: usize| &vectors[i * dim..(i + 1) * dim];
+    let mut strongest: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n];
+    // Blocks keep both sides of a comparison in the CPU cache.
+    for block_p in (0..n).step_by(BLOCK_ROWS) {
+        for block_q in (block_p..n).step_by(BLOCK_ROWS) {
+            on_block();
+            for p in block_p..(block_p + BLOCK_ROWS).min(n) {
+                for q in block_q.max(p + 1)..(block_q + BLOCK_ROWS).min(n) {
+                    let similarity = dot(row(p), row(q));
+                    if similarity >= threshold {
+                        keep(&mut strongest[p], k, similarity, q as u32);
+                        keep(&mut strongest[q], k, similarity, p as u32);
+                    }
+                }
+            }
+        }
+    }
+    let mut graph: Graph = vec![Vec::new(); n];
+    for (p, list) in strongest.iter().enumerate() {
+        for &(similarity, q) in list {
+            let weight = (similarity as f64 * WEIGHT_SCALE).round() as i64;
+            graph[p].push((q, weight));
+            graph[q as usize].push((p as u32, weight));
+        }
+    }
+    for list in &mut graph {
+        list.sort_unstable();
+        list.dedup();
+    }
+    graph
+}
+
+/// Inserts into a list with the strongest pair first and at most `k` entries.
+/// If two similarities are equal, the lower row number comes first.
+fn keep(list: &mut Vec<(f32, u32)>, k: usize, similarity: f32, row: u32) {
+    let at = list.partition_point(|&(s, r)| s > similarity || (s == similarity && r < row));
+    if at < k {
+        list.truncate(k - 1);
+        list.insert(at, (similarity, row));
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports AVX2.
+        return unsafe { dot_avx2(a, b) };
+    }
+    dot_portable(a, b)
+}
+
+/// The same code as `dot_portable`, but the compiler can use AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    dot_portable(a, b)
+}
+
+#[inline(always)]
+fn dot_portable(a: &[f32], b: &[f32]) -> f32 {
+    const LANES: usize = 32;
+    let (a, a_rest) = a.as_chunks::<LANES>();
+    let (b, b_rest) = b.as_chunks::<LANES>();
+    let mut sums = [0f32; LANES];
+    for (a, b) in a.iter().zip(b) {
+        for i in 0..LANES {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    let rest: f32 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
+    sums.iter().sum::<f32>() + rest
+}
+
+/// A fixed pseudo-random order (Fisher-Yates shuffle with SplitMix64).
+pub fn visit_order(n: usize) -> Vec<u32> {
+    let mut state = 0u64;
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    for i in (1..n).rev() {
+        state = state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^= z >> 31;
+        order.swap(i, (z % (i as u64 + 1)) as usize);
+    }
+    order
+}
+
+/// Gives each row the label with the highest attraction until no label changes.
+/// In a tie the current label stays. If it is not in the tie, the lowest label wins.
+pub fn relabel(graph: &Graph, order: &[u32]) -> Vec<u32> {
+    let mut labels: Vec<u32> = (0..graph.len() as u32).collect();
+    let mut attraction = vec![0i64; graph.len()];
+    for _ in 0..MAX_PASSES {
+        let mut ready = true;
+        for &q in order {
+            let edges = &graph[q as usize];
+            for &(p, weight) in edges {
+                attraction[labels[p as usize] as usize] += weight;
+            }
+            let current = labels[q as usize];
+            let mut best = current;
+            for &(p, _) in edges {
+                let label = labels[p as usize];
+                let (new, old) = (attraction[label as usize], attraction[best as usize]);
+                if new > old || (new == old && best != current && label < best) {
+                    best = label;
+                }
+            }
+            for &(p, _) in edges {
+                attraction[labels[p as usize] as usize] = 0;
+            }
+            if best != current {
+                labels[q as usize] = best;
+                ready = false;
+            }
+        }
+        if ready {
+            break;
+        }
+    }
+    labels
+}
+
+/// Numbers the clusters by size and calculates the statistics of each row.
+fn summarize(graph: &Graph, labels: &[u32]) -> Vec<Row> {
+    let n = labels.len();
+    let mut size = vec![0i32; n];
+    let mut first_row = vec![n; n];
+    for (i, &label) in labels.iter().enumerate() {
+        size[label as usize] += 1;
+        first_row[label as usize] = first_row[label as usize].min(i);
+    }
+    let mut by_size: Vec<usize> = (0..n).filter(|&label| size[label] > 0).collect();
+    by_size.sort_by_key(|&label| (-size[label], first_row[label]));
+    let mut id = vec![0i32; n];
+    for (i, &label) in by_size.iter().enumerate() {
+        id[label] = i as i32 + 1;
+    }
+
+    let mut attraction = vec![0i64; n + 1]; // indexed by cluster ID
+    let mut rows = Vec::with_capacity(n);
+    for (edges, &label) in graph.iter().zip(labels) {
+        let own = id[label as usize];
+        let ids = edges.iter().map(|&(p, _)| id[labels[p as usize] as usize]);
+        for (id, &(_, weight)) in ids.clone().zip(edges) {
+            attraction[id as usize] += weight;
+        }
+        let total: i64 = edges.iter().map(|&(_, weight)| weight).sum();
+        let own_attraction = attraction[own as usize];
+        let next = ids
+            .clone()
+            .filter(|&id| id != own)
+            .max_by_key(|&id| (attraction[id as usize], -id))
+            .map(|id| (id, attraction[id as usize] as f64 / WEIGHT_SCALE));
+        ids.for_each(|id| attraction[id as usize] = 0);
+        rows.push(Row {
+            cluster_id: own,
+            cluster_size: size[label as usize],
+            degree: edges.len() as i32,
+            attraction: own_attraction as f64 / WEIGHT_SCALE,
+            share: (total > 0).then(|| own_attraction as f64 / total as f64),
+            next,
+        });
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(vectors: Vec<f32>, dim: usize) -> Vec<Row> {
+        cluster(vectors, dim, 0.18, 30, || {})
+    }
+
+    fn ids(rows: &[Row]) -> Vec<i32> {
+        rows.iter().map(|r| r.cluster_id).collect()
+    }
+
+    /// `n` rows around each axis, with a small deterministic deviation.
+    fn groups(axes: usize, n: usize, dim: usize) -> Vec<f32> {
+        let mut vectors = Vec::new();
+        for axis in 0..axes {
+            for i in 0..n {
+                for d in 0..dim {
+                    let deviation = ((axis * n + i) * 31 + d * 17) % 13;
+                    vectors.push(if d == axis { 1.0 } else { deviation as f32 * 0.005 });
+                }
+            }
+        }
+        vectors
+    }
+
+    #[test]
+    fn separate_groups_give_separate_clusters() {
+        for axes in [2, 3, 5] {
+            let rows = run(groups(axes, 40, 40), 40);
+            let expected: Vec<i32> = (0..axes as i32).flat_map(|c| vec![c + 1; 40]).collect();
+            assert_eq!(ids(&rows), expected);
+            assert!(rows.iter().all(|r| r.cluster_size == 40));
+        }
+    }
+
+    #[test]
+    fn largest_cluster_is_number_one() {
+        let mut vectors = groups(2, 40, 8);
+        vectors.drain(..20 * 8);
+        let rows = run(vectors, 8);
+        assert_eq!((rows[0].cluster_id, rows[0].cluster_size), (2, 20));
+        assert_eq!((rows[59].cluster_id, rows[59].cluster_size), (1, 40));
+    }
+
+    #[test]
+    fn small_and_degenerate_input() {
+        assert!(run(vec![], 4).is_empty());
+        assert_eq!(ids(&run(vec![1.0, 2.0], 2)), [1]);
+        // Two different rows are opposite after centring.
+        assert_eq!(ids(&run(vec![1.0, 2.0, 1.0, 2.1], 2)), [1, 2]);
+        assert_eq!(ids(&run(vec![0.0; 6], 2)), [1, 2, 3]);
+    }
+
+    #[test]
+    fn identical_rows_are_one_cluster_and_a_zero_row_is_not_in_it() {
+        let v = [0.3f32, -0.7, 0.11];
+        let vectors = [v, v, [0.0; 3], v.map(|x| x * 5.0)].concat();
+        let rows = run(vectors, 3);
+        assert_eq!(ids(&rows), [1, 1, 2, 1]);
+        assert_eq!(rows[0].cluster_size, 3);
+    }
+
+    #[test]
+    fn row_without_edges_has_no_share() {
+        let mut vectors = groups(2, 10, 8);
+        vectors.extend([0.0; 8]);
+        let row = run(vectors, 8)[20];
+        let expected = Row {
+            cluster_id: 3,
+            cluster_size: 1,
+            degree: 0,
+            attraction: 0.0,
+            share: None,
+            next: None,
+        };
+        assert_eq!(row, expected);
+    }
+
+    #[test]
+    fn statistics_match_a_graph_calculated_by_hand() {
+        // Rows 0, 1 and 2 are a triangle. Rows 3 and 4 are a pair. 2-3 is a bridge.
+        let w = |x: f64| (x * WEIGHT_SCALE) as i64;
+        let mut graph: Graph = vec![Vec::new(); 5];
+        for (p, q, x) in [(0, 1, 0.5), (0, 2, 0.5), (1, 2, 0.5), (3, 4, 0.75), (2, 3, 0.25)] {
+            graph[p].push((q as u32, w(x)));
+            graph[q].push((p as u32, w(x)));
+        }
+        let labels = relabel(&graph, &[0, 1, 2, 3, 4]);
+        let rows = summarize(&graph, &labels);
+        assert_eq!(ids(&rows), [1, 1, 1, 2, 2]);
+        assert_eq!((rows[2].degree, rows[2].attraction), (3, 1.0));
+        assert_eq!((rows[2].share, rows[2].next), (Some(0.8), Some((2, 0.25))));
+        assert_eq!((rows[3].share, rows[3].next), (Some(0.75), Some((1, 0.25))));
+        assert_eq!((rows[4].share, rows[4].next), (Some(1.0), None));
+    }
+
+    #[test]
+    fn neighbors_match_a_direct_search() {
+        // 70 rows use more than two blocks. Many similarities are equal.
+        let mut vectors: Vec<f32> =
+            (0..70 * 5).map(|i| ((i * i * 7 + i) % 11) as f32 - 5.0).collect();
+        center(&mut vectors, 5);
+        let row = |i: usize| &vectors[i * 5..(i + 1) * 5];
+        let kept: Vec<Vec<usize>> = (0..70)
+            .map(|p| {
+                let mut all: Vec<usize> =
+                    (0..70).filter(|&q| q != p && dot(row(p), row(q)) >= 0.2).collect();
+                all.sort_by(|&a, &b| dot(row(p), row(b)).total_cmp(&dot(row(p), row(a))));
+                all.truncate(4);
+                all
+            })
+            .collect();
+        let graph = neighbors(&vectors, 5, 0.2, 4, || {});
+        for p in 0..70 {
+            let found: Vec<usize> = graph[p].iter().map(|e| e.0 as usize).collect();
+            let expected: Vec<usize> =
+                (0..70).filter(|&q| kept[p].contains(&q) || kept[q].contains(&p)).collect();
+            assert_eq!(found, expected, "row {p}");
+        }
+    }
+
+    #[test]
+    fn dot_uses_all_dimensions() {
+        for n in [1, 31, 32, 33, 100] {
+            let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
+            assert_eq!(dot(&a, &a), (0..n).map(|i| (i * i) as f32).sum::<f32>());
+        }
+    }
+}

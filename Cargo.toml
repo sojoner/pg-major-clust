@@ -1,0 +1,20 @@
+[package]
+name = "pg_major_clust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg19"]
+pg18 = ["pgrx/pg18"]
+pg19 = ["pgrx/pg19"]
+
+[dependencies]
+pgrx = "=0.20.1"
+
+[profile.release]
+panic = "unwind"
