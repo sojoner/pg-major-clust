@@ -1,4 +1,5 @@
-//! MajorClust (Stein and Busch 2005, section 2.2) on centred cosine similarity.
+//! MajorClust (Stein and Busch 2005, section 2.2) on a similarity graph of the rows.
+//! The default similarity is the centred cosine.
 //!
 //! Pure Rust without PostgreSQL calls. Run the tests with:
 //! `rustc --edition 2024 --test src/cluster.rs -o /tmp/cluster_test && /tmp/cluster_test`
@@ -23,6 +24,33 @@ pub struct Row {
     pub next: Option<(i32, f64)>,
 }
 
+/// Larger similarities get this weight. It prevents an overflow of the sums.
+const MAX_SIMILARITY: f64 = 1e6;
+
+/// How two rows are compared. A larger value is always more similar.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Similarity {
+    /// Cosine of the angle. Ignores the length of the vectors.
+    #[default]
+    Cosine,
+    /// Inner product. A longer vector is more similar.
+    Dot,
+    /// `1 / (1 + distance)` with the straight-line distance.
+    Euclidean,
+    /// `1 / (1 + distance)` with the sum of the absolute differences.
+    Manhattan,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub similarity: Similarity,
+    /// The part of the mean of the rows that is subtracted first, from 0 to 1.
+    /// Distances do not change with it.
+    pub centering: f64,
+    pub threshold: f64,
+    pub max_neighbors: usize,
+}
+
 /// Neighbours of each row as `(row, weight)`. Symmetric.
 pub type Graph = Vec<Vec<(u32, i64)>>;
 
@@ -31,12 +59,16 @@ pub type Graph = Vec<Vec<(u32, i64)>>;
 pub fn cluster(
     mut vectors: Vec<f32>,
     dim: usize,
-    threshold: f64,
-    max_neighbors: usize,
+    options: Options,
     on_block: impl FnMut(),
 ) -> Vec<Row> {
-    let identical = center(&mut vectors, dim);
-    let graph = neighbors(&vectors, dim, threshold as f32, max_neighbors, on_block);
+    let identical = prepare(&mut vectors, dim, options);
+    let (t, k) = (options.threshold as f32, options.max_neighbors);
+    let graph = match options.similarity {
+        Similarity::Cosine | Similarity::Dot => neighbors(&vectors, dim, t, k, dot, on_block),
+        Similarity::Euclidean => neighbors(&vectors, dim, t, k, euclidean, on_block),
+        Similarity::Manhattan => neighbors(&vectors, dim, t, k, manhattan, on_block),
+    };
     let labels = match identical {
         Some(labels) => labels,
         None => relabel(&graph, &visit_order(graph.len())),
@@ -44,27 +76,43 @@ pub fn cluster(
     summarize(&graph, &labels)
 }
 
-/// Normalizes the rows, subtracts their mean and normalizes again.
-/// Zero vectors stay zero, so they get no edges.
+/// Changes the rows in place for the similarity.
+///
+/// Cosine: normalizes the rows, subtracts `centering` times their mean and normalizes again.
+/// Dot: subtracts `centering` times the mean. Distances: no change.
+/// For cosine and dot, zero vectors stay zero, so they get no edges.
 ///
 /// If all non-zero rows are identical, centring leaves nothing to compare.
 /// Then the result contains the final labels: one cluster for these rows.
-fn center(vectors: &mut [f32], dim: usize) -> Option<Vec<u32>> {
+fn prepare(vectors: &mut [f32], dim: usize, options: Options) -> Option<Vec<u32>> {
+    let cosine = match options.similarity {
+        Similarity::Cosine => true,
+        Similarity::Dot => false,
+        Similarity::Euclidean | Similarity::Manhattan => return None,
+    };
     let mut mean = vec![0f64; dim];
     let mut nonzero = Vec::new();
     for (i, row) in vectors.chunks_exact_mut(dim).enumerate() {
-        if normalize(row, 0.0) {
+        let used = if cosine { normalize(row, 0.0) } else { row.iter().any(|&x| x != 0.0) };
+        if used {
             nonzero.push(i);
             mean.iter_mut().zip(&*row).for_each(|(m, x)| *m += *x as f64);
         }
+    }
+    if options.centering == 0.0 {
+        return None;
     }
     let mut identical = true;
     for &i in &nonzero {
         let row = &mut vectors[i * dim..(i + 1) * dim];
         for (x, m) in row.iter_mut().zip(&mean) {
-            *x = (*x as f64 - m / nonzero.len() as f64) as f32;
+            *x = (*x as f64 - options.centering * (m / nonzero.len() as f64)) as f32;
         }
-        identical &= !normalize(row, MIN_LENGTH);
+        identical &= if cosine {
+            !normalize(row, MIN_LENGTH)
+        } else {
+            row.iter().all(|x| (x.abs() as f64) <= MIN_LENGTH)
+        };
     }
     (identical && !nonzero.is_empty()).then(|| {
         let mut labels: Vec<u32> = (0..(vectors.len() / dim) as u32).collect();
@@ -91,6 +139,7 @@ pub fn neighbors(
     dim: usize,
     threshold: f32,
     k: usize,
+    similarity_of: impl Fn(&[f32], &[f32]) -> f32,
     mut on_block: impl FnMut(),
 ) -> Graph {
     let n = vectors.len() / dim;
@@ -102,7 +151,7 @@ pub fn neighbors(
             on_block();
             for p in block_p..(block_p + BLOCK_ROWS).min(n) {
                 for q in block_q.max(p + 1)..(block_q + BLOCK_ROWS).min(n) {
-                    let similarity = dot(row(p), row(q));
+                    let similarity = similarity_of(row(p), row(q));
                     if similarity >= threshold {
                         keep(&mut strongest[p], k, similarity, q as u32);
                         keep(&mut strongest[q], k, similarity, p as u32);
@@ -114,7 +163,7 @@ pub fn neighbors(
     let mut graph: Graph = vec![Vec::new(); n];
     for (p, list) in strongest.iter().enumerate() {
         for &(similarity, q) in list {
-            let weight = (similarity as f64 * WEIGHT_SCALE).round() as i64;
+            let weight = ((similarity as f64).min(MAX_SIMILARITY) * WEIGHT_SCALE).round() as i64;
             graph[p].push((q, weight));
             graph[q as usize].push((p as u32, weight));
         }
@@ -154,17 +203,31 @@ fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 #[inline(always)]
 fn dot_portable(a: &[f32], b: &[f32]) -> f32 {
+    sum_in_lanes(a, b, |a, b| a * b)
+}
+
+/// The sum of `term` over all dimensions. The compiler can calculate the lanes in parallel.
+#[inline(always)]
+fn sum_in_lanes(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f32 {
     const LANES: usize = 32;
     let (a, a_rest) = a.as_chunks::<LANES>();
     let (b, b_rest) = b.as_chunks::<LANES>();
     let mut sums = [0f32; LANES];
     for (a, b) in a.iter().zip(b) {
         for i in 0..LANES {
-            sums[i] += a[i] * b[i];
+            sums[i] += term(a[i], b[i]);
         }
     }
-    let rest: f32 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
+    let rest: f32 = a_rest.iter().zip(b_rest).map(|(&a, &b)| term(a, b)).sum();
     sums.iter().sum::<f32>() + rest
+}
+
+fn euclidean(a: &[f32], b: &[f32]) -> f32 {
+    1.0 / (1.0 + sum_in_lanes(a, b, |a, b| (a - b) * (a - b)).sqrt())
+}
+
+fn manhattan(a: &[f32], b: &[f32]) -> f32 {
+    1.0 / (1.0 + sum_in_lanes(a, b, |a, b| (a - b).abs()))
 }
 
 /// A fixed pseudo-random order (Fisher-Yates shuffle with SplitMix64).
@@ -267,7 +330,18 @@ mod tests {
     use super::*;
 
     fn run(vectors: Vec<f32>, dim: usize) -> Vec<Row> {
-        cluster(vectors, dim, 0.18, 30, || {})
+        cluster(vectors, dim, DEFAULTS, || {})
+    }
+
+    const DEFAULTS: Options = Options {
+        similarity: Similarity::Cosine,
+        centering: 1.0,
+        threshold: 0.18,
+        max_neighbors: 30,
+    };
+
+    fn run_with(vectors: &[f32], dim: usize, options: Options) -> Vec<i32> {
+        ids(&cluster(vectors.to_vec(), dim, options, || {}))
     }
 
     fn ids(rows: &[Row]) -> Vec<i32> {
@@ -364,7 +438,7 @@ mod tests {
         // 70 rows use more than two blocks. Many similarities are equal.
         let mut vectors: Vec<f32> =
             (0..70 * 5).map(|i| ((i * i * 7 + i) % 11) as f32 - 5.0).collect();
-        center(&mut vectors, 5);
+        prepare(&mut vectors, 5, DEFAULTS);
         let row = |i: usize| &vectors[i * 5..(i + 1) * 5];
         let kept: Vec<Vec<usize>> = (0..70)
             .map(|p| {
@@ -375,12 +449,76 @@ mod tests {
                 all
             })
             .collect();
-        let graph = neighbors(&vectors, 5, 0.2, 4, || {});
+        let graph = neighbors(&vectors, 5, 0.2, 4, dot, || {});
         for p in 0..70 {
             let found: Vec<usize> = graph[p].iter().map(|e| e.0 as usize).collect();
             let expected: Vec<usize> =
                 (0..70).filter(|&q| kept[p].contains(&q) || kept[q].contains(&p)).collect();
             assert_eq!(found, expected, "row {p}");
+        }
+    }
+
+    #[test]
+    fn centring_can_be_switched_off() {
+        // The two groups share a large component, so raw cosine joins them.
+        let vectors: Vec<f32> =
+            groups(2, 10, 3).chunks(3).flat_map(|r| [r[0], r[1], 3.0]).collect();
+        let centred = run_with(&vectors, 3, DEFAULTS);
+        assert_eq!(centred, [vec![1; 10], vec![2; 10]].concat());
+        let raw = run_with(&vectors, 3, Options { centering: 0.0, ..DEFAULTS });
+        assert_eq!(raw, [1; 20]);
+    }
+
+    #[test]
+    fn centring_can_be_partial() {
+        // As above. A small part of the mean is not enough to separate the groups.
+        let vectors: Vec<f32> =
+            groups(2, 10, 3).chunks(3).flat_map(|r| [r[0], r[1], 3.0]).collect();
+        let half = run_with(&vectors, 3, Options { centering: 0.1, ..DEFAULTS });
+        assert_eq!(half, [1; 20]);
+        let most = run_with(&vectors, 3, Options { centering: 0.99, ..DEFAULTS });
+        assert_eq!(most, [vec![1; 10], vec![2; 10]].concat());
+    }
+
+    #[test]
+    fn each_similarity_separates_two_groups() {
+        let vectors = groups(2, 20, 8);
+        let expected = [vec![1; 20], vec![2; 20]].concat();
+        // The distances inside a group are near 0, between the groups near 1.4 and 2.
+        for (similarity, threshold) in [
+            (Similarity::Cosine, 0.18),
+            (Similarity::Dot, 0.18),
+            (Similarity::Euclidean, 0.6),
+            (Similarity::Manhattan, 0.45),
+        ] {
+            let options = Options { similarity, threshold, ..DEFAULTS };
+            assert_eq!(run_with(&vectors, 8, options), expected, "{similarity:?}");
+        }
+    }
+
+    #[test]
+    fn dot_uses_the_length_and_cosine_does_not() {
+        // Two directions. The second row of each direction is short.
+        let vectors = [2.0, 0.0, 0.1, 0.0, 0.0, 2.0, 0.0, 0.1];
+        let options = Options { centering: 0.0, threshold: 0.5, ..DEFAULTS };
+        assert_eq!(run_with(&vectors, 2, options), [1, 1, 2, 2]);
+        let options = Options { similarity: Similarity::Dot, ..options };
+        assert_eq!(run_with(&vectors, 2, options), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn huge_similarities_do_not_overflow() {
+        let options = Options { similarity: Similarity::Dot, centering: 0.0, ..DEFAULTS };
+        let rows = cluster(vec![1e30; 100], 1, options, || {});
+        assert!(rows.iter().all(|r| r.cluster_size == 100 && r.attraction > 0.0));
+    }
+
+    #[test]
+    fn distances_use_all_dimensions() {
+        for n in [1, 31, 32, 33, 100] {
+            let (a, b) = (vec![0.0; n], vec![1.0; n]);
+            assert_eq!(euclidean(&a, &b), 1.0 / (1.0 + (n as f32).sqrt()));
+            assert_eq!(manhattan(&a, &b), 1.0 / (1.0 + n as f32));
         }
     }
 

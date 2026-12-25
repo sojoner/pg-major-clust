@@ -9,7 +9,7 @@ use pgrx::pg_sys::{Datum, FunctionCallInfo, Pg_finfo_record};
 use pgrx::prelude::*;
 
 mod cluster;
-use cluster::Row;
+use cluster::{Options, Row, Similarity};
 
 pgrx::pg_module_magic!();
 
@@ -43,13 +43,16 @@ CREATE TYPE majorclust_result AS (
 
 CREATE FUNCTION majorclust(
     embedding      vector,
-    threshold      float8 DEFAULT 0.18,
-    max_neighbors  int DEFAULT 30
+    threshold      float8 DEFAULT NULL,
+    max_neighbors  int DEFAULT 30,
+    similarity     text DEFAULT 'cosine',
+    centering      float8 DEFAULT 1.0,
+    dimensions     int DEFAULT NULL
 ) RETURNS majorclust_result
 WINDOW IMMUTABLE PARALLEL SAFE
 LANGUAGE c AS 'MODULE_PATHNAME', 'majorclust';
 
-COMMENT ON FUNCTION majorclust(vector, float8, int) IS
+COMMENT ON FUNCTION majorclust(vector, float8, int, text, float8, int) IS
     'MajorClust cluster and similarity statistics of each row in the window partition';
 "#,
     name = "majorclust"
@@ -104,6 +107,12 @@ pub unsafe extern "C-unwind" fn majorclust(fcinfo: FunctionCallInfo) -> Datum {
     // rows, and `ready` is set only after all rows are written.
     unsafe {
         let winobj: WindowObject = (*fcinfo).context.cast();
+        // The library of this version must not run below the SQL of an older version.
+        if (*fcinfo).nargs != 6 {
+            invalid(
+                "majorclust: the function in this database is from another version of the extension. Run DROP EXTENSION pg_major_clust, then CREATE EXTENSION pg_major_clust.",
+            );
+        }
         // PostgreSQL 19 accepts IGNORE NULLS for each window function that does not refuse it.
         #[cfg(feature = "pg19")]
         pg_guard_ffi_boundary(|| WinCheckAndInitializeNullTreatment(winobj, false, fcinfo));
@@ -146,22 +155,12 @@ pub unsafe extern "C-unwind" fn majorclust(fcinfo: FunctionCallInfo) -> Datum {
 /// # Safety
 /// `winobj` must be the window object of the current `majorclust` call.
 unsafe fn cluster_partition(winobj: WindowObject, count: usize) -> Vec<Option<Row>> {
-    // SAFETY: the SQL declaration gives the types of arguments 1 and 2.
-    let (threshold, max_neighbors) = unsafe {
-        (
-            f64::from_datum(argument(winobj, 1).0, argument(winobj, 1).1),
-            i32::from_datum(argument(winobj, 2).0, argument(winobj, 2).1),
-        )
-    };
-    let threshold = threshold
-        .filter(|t| *t > 0.0 && *t <= 1.0)
-        .unwrap_or_else(|| invalid("majorclust: threshold must be more than 0 and at most 1"));
-    let max_neighbors = max_neighbors
-        .filter(|k| (1..=1000).contains(k))
-        .unwrap_or_else(|| invalid("majorclust: max_neighbors must be from 1 to 1000"));
+    // SAFETY: `winobj` is the window object of this call.
+    let (options, dimensions) = unsafe { read_options(winobj) };
 
     let mut vectors = Vec::new();
-    let mut dim = 0;
+    // `full_dim` is the size of the input vectors, `dim` the size of the part in use.
+    let (mut full_dim, mut dim) = (0, 0);
     let mut has_vector = vec![false; count];
     for (i, has_vector) in has_vector.iter_mut().enumerate() {
         pgrx::check_for_interrupts();
@@ -182,28 +181,83 @@ unsafe fn cluster_partition(winobj: WindowObject, count: usize) -> Vec<Option<Ro
             if isnull {
                 continue;
             }
+            let start = vectors.len();
             let row_dim = append_vector(datum, &mut vectors);
-            if dim == 0 {
-                dim = row_dim;
-                vectors.reserve_exact((count - i - 1) * dim);
-            } else if dim != row_dim {
-                invalid(format!("majorclust: different vector dimensions {dim} and {row_dim}"));
+            if full_dim == 0 {
+                full_dim = row_dim;
+                dim = dimensions.unwrap_or(row_dim);
+                if dim > row_dim {
+                    invalid(format!(
+                        "majorclust: dimensions is {dim}, but the vectors have {row_dim}"
+                    ));
+                }
+                // Room for the last row before it is shortened.
+                vectors.reserve((count - i - 1) * dim + full_dim - dim);
+            } else if full_dim != row_dim {
+                invalid(format!(
+                    "majorclust: different vector dimensions {full_dim} and {row_dim}"
+                ));
             }
+            vectors.truncate(start + dim);
         }
         *has_vector = true;
     }
     if dim == 0 {
         return vec![None; count];
     }
-    let mut rows = cluster::cluster(
-        vectors,
-        dim,
-        threshold,
-        max_neighbors as usize,
-        pgrx::check_for_interrupts,
-    )
-    .into_iter();
+    let mut rows = cluster::cluster(vectors, dim, options, pgrx::check_for_interrupts).into_iter();
     has_vector.into_iter().map(|has| if has { rows.next() } else { None }).collect()
+}
+
+/// Reads and checks the arguments after the embedding, from the current row.
+/// The second value is the number of dimensions to use, `None` for all.
+///
+/// # Safety
+/// `winobj` must be the window object of the current `majorclust` call.
+unsafe fn read_options(winobj: WindowObject) -> (Options, Option<usize>) {
+    // SAFETY: the SQL declaration gives the types of arguments 1 to 5.
+    let (threshold, max_neighbors, similarity, centering, dimensions) = unsafe {
+        let [t, k, s, c, d] = [1, 2, 3, 4, 5].map(|i| argument(winobj, i));
+        (
+            f64::from_datum(t.0, t.1),
+            i32::from_datum(k.0, k.1),
+            String::from_datum(s.0, s.1),
+            f64::from_datum(c.0, c.1),
+            i32::from_datum(d.0, d.1),
+        )
+    };
+    let similarity = match similarity.as_deref() {
+        Some("cosine") => Similarity::Cosine,
+        Some("dot") => Similarity::Dot,
+        Some("euclidean") => Similarity::Euclidean,
+        Some("manhattan") => Similarity::Manhattan,
+        _ => invalid("majorclust: similarity must be cosine, dot, euclidean or manhattan"),
+    };
+    let threshold = match threshold {
+        Some(t) => t,
+        None if similarity == Similarity::Cosine => 0.18,
+        None => invalid("majorclust: set a threshold, only cosine has a default"),
+    };
+    // An inner product has no upper limit.
+    let highest = if similarity == Similarity::Dot { f64::MAX } else { 1.0 };
+    if !(threshold > 0.0 && threshold <= highest) {
+        invalid("majorclust: threshold must be more than 0 and at most 1 (no upper limit for dot)");
+    }
+    let max_neighbors = max_neighbors
+        .filter(|k| (1..=1000).contains(k))
+        .unwrap_or_else(|| invalid("majorclust: max_neighbors must be from 1 to 1000"));
+    let centering = centering
+        .filter(|c| (0.0..=1.0).contains(c))
+        .unwrap_or_else(|| invalid("majorclust: centering must be from 0 to 1"));
+    let dimensions = dimensions.map(|d| {
+        usize::try_from(d)
+            .ok()
+            .filter(|&d| d > 0)
+            .unwrap_or_else(|| invalid("majorclust: dimensions must be 1 or more"))
+    });
+    let options =
+        Options { similarity, centering, threshold, max_neighbors: max_neighbors as usize };
+    (options, dimensions)
 }
 
 /// # Safety

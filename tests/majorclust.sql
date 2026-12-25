@@ -60,10 +60,39 @@ DO $$ BEGIN
     -- Each row keeps one edge, so there are 100 edges or fewer, with two ends each.
     ASSERT (SELECT sum((m).degree) <= 200 FROM (
         SELECT majorclust(embedding, max_neighbors => 1) OVER () AS m FROM items) t), 'max_neighbors';
+
+    -- A NULL threshold is the default of the similarity.
+    ASSERT NOT EXISTS (
+        (SELECT id, majorclust(embedding, NULL) OVER (ORDER BY id) FROM items)
+        EXCEPT
+        (SELECT id, majorclust(embedding, 0.18, 30, 'cosine', 1.0, 16) OVER (ORDER BY id) FROM items)), 'defaults';
+    -- The first 8 dimensions give the same result as vectors of 8 dimensions.
+    ASSERT NOT EXISTS (
+        (SELECT id, majorclust(embedding, dimensions => 8) OVER (ORDER BY id) FROM items)
+        EXCEPT
+        (SELECT id, majorclust(subvector(embedding, 1, 8)) OVER (ORDER BY id) FROM items)), 'dimensions';
+    -- Each similarity finds the two groups.
+    ASSERT (SELECT count(*) = 3 AND bool_and(ok) FROM (
+        SELECT (SELECT bool_and(one_group) AND count(*) = 2 FROM (
+            SELECT min(first_group::int) = max(first_group::int) AS one_group FROM (
+                SELECT first_group, majorclust(embedding, t, 100, s) OVER (ORDER BY id) AS m
+                FROM items WHERE id <= 100) c
+            GROUP BY (m).cluster_id) g) AS ok
+        FROM (VALUES ('dot', 0.18), ('euclidean', 0.6), ('manhattan', 0.4)) v(s, t)) a), 'similarities';
+    -- Without centring, all raw similarities of these rows are positive. With it, the groups are opposite.
+    ASSERT (SELECT bool_and((m).degree = 99) FROM (
+        SELECT majorclust(embedding, 0.001, 1000, centering => 0) OVER () AS m FROM items WHERE id <= 100) t), 'no centring';
 END $$;
 
 SELECT pg_temp.fails('SELECT majorclust(embedding, 0) OVER () FROM items', '%threshold must%');
-SELECT pg_temp.fails('SELECT majorclust(embedding, NULL) OVER () FROM items', '%threshold must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, similarity => ''dot'') OVER () FROM items', '%set a threshold%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, 1.5) OVER () FROM items', '%threshold must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, similarity => ''l2'') OVER () FROM items', '%similarity must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, similarity => NULL) OVER () FROM items', '%similarity must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, centering => NULL) OVER () FROM items', '%centering must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, centering => 1.1) OVER () FROM items', '%centering must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, dimensions => 0) OVER () FROM items', '%dimensions must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, dimensions => 17) OVER () FROM items', '%vectors have 16%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, ''NaN'') OVER () FROM items', '%threshold must%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, 0.2, 0) OVER () FROM items', '%max_neighbors must%');
 SELECT pg_temp.fails('SELECT majorclust(e) OVER () FROM (VALUES (''[1,2]''::vector), (''[1,2,3]'')) v(e)', '%dimensions 2 and 3%');

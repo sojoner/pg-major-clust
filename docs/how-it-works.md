@@ -236,7 +236,7 @@ The comparison takes most of the time, and it grows with the **square** of the r
 - **Rows.** `majorclust.max_rows` (default 10,000) stops a larger partition with an error before the calculation starts. You can set it up to 100,000 in a session. The function is made for selections, not for tables with millions of rows.
 - **Memory.** All vectors of the partition are copied: rows x dimensions x 4 bytes, which is 41 MB for 10,000 rows with 1024 dimensions. The graph comes on top of that. `work_mem` does not limit this memory.
 - **Type.** The input is pgvector's `vector`. `halfvec`, `sparsevec` and `bit` are not supported.
-- **Parameters.** `threshold` must be more than 0 and at most 1, and `max_neighbors` from 1 to 1000. Both are read from the first row of the partition.
+- **Parameters.** This page describes the defaults: cosine similarity with centring. The parameters `similarity`, `centering` and `dimensions` change them, see [usage.md](usage.md#similarity-centring-and-dimensions). All parameters are read from the first row of the partition.
 
 Special cases:
 
@@ -253,5 +253,5 @@ Special cases:
 
 | File | Content |
 |---|---|
-| [`src/cluster.rs`](../src/cluster.rs) | The algorithm in plain Rust without PostgreSQL calls: `center`, `neighbors`, `relabel`, `summarize` |
+| [`src/cluster.rs`](../src/cluster.rs) | The algorithm in plain Rust without PostgreSQL calls: `prepare`, `neighbors`, `relabel`, `summarize` |
 | [`src/lib.rs`](../src/lib.rs) | The SQL declaration, the setting and the window function |

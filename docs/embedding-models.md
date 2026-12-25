@@ -24,6 +24,8 @@ flowchart TD
     I --> F
 ```
 
+**Quick report on your column:** `make analyze TABLE=documents COLUMN=embedding DB=mydb` (for the database of this repository), or `psql -v tbl=documents -v col=embedding -f sample/analyze.sql` (for any database). It shows the vector length, the spread for several numbers of dimensions, and the thresholds for [other similarity measures](usage.md#similarity-centring-and-dimensions). It uses a random sample of 500 rows.
+
 ## Why the model matters
 
 Each model has its own scale. In our tests, the mean similarity of two articles was 0.06 for one model and 0.47 for another. A similarity of 0.3 is a strong link in the first model and means nothing in the second.
@@ -159,16 +161,36 @@ LIMIT 20;
 
 ## Shortened vectors
 
-Some models are trained so that you can keep only the first dimensions. This makes `majorclust()` about 3 times faster for 256 instead of 1024 dimensions. Normalize the short vector again:
+Some models are trained so that you can keep only the first dimensions. Use the parameter `dimensions`:
 
 ```sql
-ALTER TABLE documents ADD COLUMN embedding_256 vector(256);
-UPDATE documents SET embedding_256 = l2_normalize(subvector(embedding, 1, 256));
+SELECT majorclust(embedding, dimensions => 256) OVER (ORDER BY id) FROM documents;
 ```
 
-- **256 dimensions were safe [measured]:** the F-measure fell by 0.02 or less for four models with 768 or 1024 dimensions.
-- **Below 256, test first [measured]:** `mxbai-embed-large` fell from 0.96 to 0.80 with 128 dimensions, and to 0.53 with 64. Different topics joined. Here a threshold of `2 x spread` helped: 0.90 and 0.74. The other three models still had 0.95 or more with 128 dimensions.
-- Measure the spread again for the short column. It increases when you remove dimensions.
+This makes `majorclust()` about 3 times faster for 256 instead of 1024 dimensions. **[measured]** With `cosine`, the default, the function normalizes the short vector itself. For the other similarity measures it does not, see [usage.md](usage.md#similarity-centring-and-dimensions).
+
+- **256 dimensions were safe [measured]:** the F-measure fell by 0.025 or less for the models with 768 or 1024 dimensions.
+- **Below 256, test first [measured]:** results differ much between models. With 64 dimensions, `bge-m3` fell from 0.96 to 0.53, and `nomic-embed-text` to 0.88. Some results for 128 dimensions look good on all 500 rows and are worse on subsets of 300.
+- **The clusters stay, but the details change [measured].** With 256 dimensions, only about 70% of the 10 nearest rows of each row are the same as with all dimensions. The report shows this as `same_neighbours`.
+- The spread increases when you remove dimensions.
+
+### Threshold for shortened vectors
+
+**With `cosine`, keep the default 0.18 for 256 dimensions or more. [measured]** A threshold that grows with the spread changed the F-measure by 0.03 or less at 256 dimensions, and made one of four models worse. With 64 dimensions it helped, up to 0.56 to 0.74 for `bge-m3`. No model got back to its result with all dimensions, so use more dimensions instead. See [evaluation.md](evaluation.md#threshold-and-number-of-dimensions).
+
+**With `dot`, `euclidean` or `manhattan`, calculate the threshold for your number of dimensions. [measured]** The function does not normalize the shortened vectors for these measures, so their values change much:
+
+| Threshold for the sample, `qwen3-embedding:0.6b` | 1024 dimensions | 256 dimensions |
+|---|---|---|
+| `dot` | 0.148 | 0.035 |
+| `euclidean` | 0.463 | 0.641 |
+| `manhattan` | 0.033 | 0.125 |
+
+```bash
+make analyze TABLE=documents COLUMN=embedding DB=mydb DIMS=256
+```
+
+With `psql`, add `-v dims=256`.
 
 ## When to change `max_neighbors`
 
@@ -196,7 +218,7 @@ Measure the spread again also when the content of the table changes much. **[adv
 | Many clusters with one or two rows | The threshold is more than `2 x spread` | Measure the spread. Lower the threshold. |
 | Few large clusters with different topics | The threshold is too low, or the vectors have too few dimensions | Raise the threshold, up to `2 x spread`. Use more dimensions. |
 | One topic is split into several clusters | `max_neighbors` is too low for this group, or the selection has only one topic | Try `max_neighbors => 100`. Select more rows. |
-| A search result of 100 rows gives 15 or more clusters | Normal: the function subtracts what all rows share and shows the parts of the topic | Select more rows if you want broad topics. |
+| A search result of 100 rows gives 15 or more clusters | The function subtracts what all rows share and shows the parts of the topic | For broad topics, use [threshold 0.10 and `centering => 0.75`](usage.md#search-results-split-into-many-small-clusters), or select more rows. |
 | Clusters follow the import date and not the topic | Two models, versions or input formats in one column | Calculate all vectors again with one format. |
 | Fewer rows than the `LIMIT` | `hnsw.iterative_scan` is off, or an older pgvector where off is the default | `SET hnsw.iterative_scan = strict_order`, or increase `hnsw.ef_search`. |
 | Two rows always give two clusters | Two different rows are opposite after the mean is subtracted | Use larger selections. The smallest tested selection had 50 rows. |

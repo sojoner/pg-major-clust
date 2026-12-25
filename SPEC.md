@@ -34,8 +34,11 @@ pgvector must already be in the database. The extension does not store vectors.
 ```sql
 majorclust(
     embedding      vector,
-    threshold      float8 DEFAULT 0.18,
-    max_neighbors  int    DEFAULT 30
+    threshold      float8  DEFAULT NULL,     -- NULL means 0.18, for cosine only
+    max_neighbors  int     DEFAULT 30,
+    similarity     text    DEFAULT 'cosine', -- 'cosine', 'dot', 'euclidean', 'manhattan'
+    centering      float8  DEFAULT 1.0,      -- 0 to 1
+    dimensions     int     DEFAULT NULL      -- NULL means all dimensions
 ) OVER (...) RETURNS majorclust_result
 ```
 
@@ -68,8 +71,12 @@ Rules:
 - A zero vector has no edges. It becomes a cluster of one row.
 - A row with no edges has a NULL `share`.
 - Different dimensions in one selection cause an error.
-- `threshold` must be more than 0 and at most 1. `max_neighbors` must be from 1 to 1000.
-- The function reads `threshold` and `max_neighbors` from the first row of the partition.
+- `similarity` is `cosine`, `dot`, `euclidean` or `manhattan`. The two distances give the similarity `1 / (1 + distance)`.
+- A NULL `threshold` means 0.18 for `cosine`. The other measures need a threshold.
+- `threshold` must be more than 0 and at most 1. For `dot` there is no upper limit. `max_neighbors` must be from 1 to 1000.
+- `centering` is from 0 to 1. Step 2 of section 5.1 subtracts this part of the mean. It has no effect on the distances.
+- `dimensions` uses the first N values of each vector. It must be from 1 to the number of dimensions.
+- The function reads all parameters from the first row of the partition.
 
 ### 3.2 `majorclust_spread`
 
@@ -307,4 +314,4 @@ tests/sample.sql           quality check on the sample
 
 Must version 1 also return the edge list (row A, row B, weight)? This specification returns statistics for each row only.
 
-Must the function have an option to switch off centring? The tests on public data show cases for both. Today it always centres.
+Decided 2026-12-25: the parameter `centering` controls the centring. The default stays 1.0, because the tests on public data show cases for both.

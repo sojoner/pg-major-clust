@@ -1,10 +1,14 @@
 export PG_MAJOR ?= 19
 EMBED_MODEL ?= qwen3-embedding:0.6b
+TABLE ?= articles
+COLUMN ?= embedding
+DB ?= majorclust
+DIMS ?=
 
 EXEC := docker compose exec -T postgres
 PSQL := $(EXEC) psql -X -q -v ON_ERROR_STOP=1 -U postgres
 
-.PHONY: help up install sample test lifecycle psql image down
+.PHONY: help up install sample test lifecycle psql image down analyze
 help: ## Show this help message
 	@grep -E '^[a-z]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-10s %s\n", $$1, $$2}'
 
@@ -20,6 +24,9 @@ sample: install ## Embed sample/articles.tsv with EMBED_MODEL load it into the t
 	$(PSQL) -d majorclust -f sample/schema.sql
 	python3 sample/embed.py $(EMBED_MODEL) | $(PSQL) -d majorclust -c 'COPY articles FROM STDIN'
 	$(PSQL) -d majorclust -f sample/index.sql -f tests/sample.sql
+
+analyze: up ## Report dimensions, spread and thresholds of an embedding column (TABLE, COLUMN, DB, DIMS)
+	$(PSQL) -d $(DB) -v tbl=$(TABLE) -v col=$(COLUMN) $(if $(DIMS),-v dims=$(DIMS)) -f sample/analyze.sql
 
 test: install ## Run the unit tests and the SQL tests
 	$(EXEC) sh -c 'rustc --edition 2024 --test src/cluster.rs -o /tmp/cluster_test && /tmp/cluster_test -q'

@@ -4,7 +4,7 @@ A PostgreSQL extension that clusters the rows of a query by their [pgvector](htt
 It adds one window function, `majorclust()`. Your query selects the rows, for example with a vector search.
 Each row comes back with a cluster ID and similarity statistics. You do not choose the number of clusters.
 
-**Status: alpha (0.0.1).** The function and its result fields can change. There is no upgrade path between alpha versions yet.
+**Status: alpha (0.0.2).** The function and its result fields can change. There is no upgrade path between alpha versions yet.
 
 ```sql
 SELECT title, (m).cluster_id, (m).cluster_size, (m).share

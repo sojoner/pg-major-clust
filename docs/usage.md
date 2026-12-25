@@ -7,6 +7,7 @@ Install the extension first: [install.md](install.md). For the algorithm, read [
 - [The sample data](#the-sample-data)
 - [Function and result](#function-and-result)
 - [Cluster a vector search](#cluster-a-vector-search)
+- [Search results split into many small clusters](#search-results-split-into-many-small-clusters)
 - [Name the clusters](#name-the-clusters)
 - [Cluster a filtered selection](#cluster-a-filtered-selection)
 - [Cluster each group separately](#cluster-each-group-separately)
@@ -33,8 +34,11 @@ Another machine can give small differences, because the model does not calculate
 ```sql
 majorclust(
     embedding      vector,
-    threshold      float8 DEFAULT 0.18,
-    max_neighbors  int    DEFAULT 30
+    threshold      float8  DEFAULT NULL,     -- NULL means 0.18, for cosine only
+    max_neighbors  int     DEFAULT 30,
+    similarity     text    DEFAULT 'cosine', -- 'cosine', 'dot', 'euclidean', 'manhattan'
+    centering      float8  DEFAULT 1.0,      -- 0 to 1
+    dimensions     int     DEFAULT NULL      -- NULL means all dimensions
 ) OVER (...) RETURNS majorclust_result
 ```
 
@@ -44,7 +48,7 @@ majorclust(
 | `cluster_size` | Number of rows in the cluster |
 | `degree` | Number of similar rows (edges) of this row |
 | `attraction` | Sum of the similarities to the row's own cluster. The row with the highest value represents the cluster. |
-| `share` | Part of the row's similarity that is inside its own cluster, from 0 to 1. NULL if the row has no edges. |
+| `share` | Part of the row's similarity that is inside its own cluster, from 0 to 1. NULL if the row has no edges. A high value does not prove that the cluster is correct. |
 | `next_cluster_id` | The other cluster with the highest attraction. NULL if there is none. |
 | `next_attraction` | Attraction of `next_cluster_id` |
 
@@ -106,6 +110,29 @@ ORDER BY (m).cluster_id, (m).attraction DESC;
 ```
 
 In your application, replace the inner `SELECT embedding ...` with the embedding of the search text: `ORDER BY embedding <=> $1`.
+
+## Search results split into many small clusters
+
+The rows of a search result are all close to each other. The default settings then often give many clusters with one or two rows. If you want broad topics, use these values:
+
+```sql
+majorclust(embedding, 0.10, centering => 0.75) OVER (ORDER BY page_id)
+```
+
+It subtracts only a part of the mean and links more rows. On 100 searches in the sample (`qwen3-embedding:0.6b`, about 6 to 10 topics in each result):
+
+| Rows | Settings | Agreement with the labels (ARI) | Purity | Clusters | Clusters of one row |
+|---|---|---|---|---|---|
+| 60 | default | 0.12 | 0.94 | 27.7 | 17.3 |
+| 60 | 0.10, centering 0.75 | 0.59 | 0.90 | 4.7 | 0 |
+| 100 | default | 0.36 | 0.94 | 22.2 | 8.1 |
+| 100 | 0.10, centering 0.75 | 0.86 | 0.88 | 5.1 | 0 |
+| 200 | default | 0.84 | 0.96 | 11.8 | 0.4 |
+| 200 | 0.10, centering 0.75 | 0.86 | 0.88 | 7.3 | 0 |
+
+ARI is 1 for a perfect result and near 0 for a random one. Purity is the part of the rows that have the main label of their cluster.
+
+**The cost:** the clusters are broader, and more rows are in a cluster of another topic. You often get fewer clusters than there are topics. On harder public data (news texts), the gain was small: ARI rose by about 0.02 to 0.05. Compare both settings on your data. See [evaluation.md](evaluation.md#search-results-threshold-and-partial-centring).
 
 ## Name the clusters
 
@@ -445,18 +472,62 @@ ORDER BY n;
 
 | Setting | Default | What it does | When to change it |
 |---|---|---|---|
-| `threshold` | 0.18 | Two rows are similar if their centred similarity is at or above this value. | First [measure it for your model](embedding-models.md). Increase it for smaller, stricter clusters. Decrease it if too many rows are outliers. |
+| `threshold` | 0.18 (cosine) | Two rows are similar if their similarity is at or above this value. | First [measure it for your model](embedding-models.md). Increase it for smaller, stricter clusters. Decrease it if too many rows are outliers. |
 | `max_neighbors` | 30 | Each row keeps its strongest neighbours. This limits the graph. | Increase it if a uniform group splits. A high value can merge different topics. Decrease it for more detail. |
+| `similarity` | `'cosine'` | [How two rows are compared](#similarity-centring-and-dimensions) | Seldom. It is not a quality setting. |
+| `centering` | 1.0 | The part of the mean of the selection that is subtracted first | [Search results split too much](#search-results-split-into-many-small-clusters). 0 compares the raw vectors. |
+| `dimensions` | all | Uses only the first N values of each vector | For speed, with a model that permits shortened vectors. |
 | `majorclust.max_rows` | 10000 | A larger partition causes an error before the calculation. The maximum is 100000. | Increase it only for a planned large selection. |
 
-The threshold is not the raw cosine similarity. The function subtracts the mean of the selection first, so a value such as 0.7 is much too high.
+With the default settings, the threshold is not the raw cosine similarity. The function subtracts the mean of the selection first, so a value such as 0.7 is much too high.
 
-Both function settings apply to the full partition. The function reads them from its first row.
+All function settings apply to the full partition. The function reads them from its first row.
 
 ```sql
 SELECT majorclust(embedding, threshold => 0.2, max_neighbors => 50) OVER (ORDER BY page_id) FROM articles;
 
 SET majorclust.max_rows = 20000;   -- for this session
 ```
+
+### Similarity, centring and dimensions
+
+| `similarity` | Value of a pair | Threshold | With `centering` |
+|---|---|---|---|
+| `'cosine'` | Cosine of the angle. The length of the vectors has no effect. | 0 to 1, default 0.18 | Has an effect |
+| `'dot'` | Inner product. A longer vector is more similar. | More than 0, no default | Has an effect |
+| `'euclidean'` | `1 / (1 + distance)`, as pgvector `<->` | 0 to 1, no default | No effect |
+| `'manhattan'` | `1 / (1 + distance)`, as pgvector `<+>` | 0 to 1, no default | No effect |
+
+A distance does not change when the same mean is subtracted from both vectors. Thus `centering` does nothing for the two distances.
+
+**Most embedding models return vectors of length 1.** For them, cosine, inner product and euclidean distance put raw pairs in the same order. A different `similarity` then does not give better clusters. In our tests, no measure was clearly better than the default. Use this parameter if your queries or your vectors need it, for example vectors whose length has a meaning.
+
+A threshold is valid for one measure, one model, one value of `centering` and one number of dimensions. Do not copy it. Calculate it for your column:
+
+```bash
+make analyze TABLE=articles COLUMN=embedding
+```
+
+```text
+ linked_% |  dot   | euclidean | manhattan
+----------+--------+-----------+-----------
+      5.7 | 0.1480 |    0.4630 |    0.0329
+```
+
+Each value links the same number of pairs as cosine with 0.18. Use it like this:
+
+```sql
+SELECT majorclust(embedding, 0.463, similarity => 'euclidean') OVER (ORDER BY page_id) FROM articles;
+```
+
+The script is [`sample/analyze.sql`](../sample/analyze.sql). It needs only pgvector, so you can also run it with `psql -v tbl=documents -v col=embedding -f sample/analyze.sql`.
+
+With `dimensions => 256`, the function reads the first 256 values of each vector. You do not need a second column. Only `cosine` normalizes the shortened vectors again. Thus a threshold for `dot`, `euclidean` or `manhattan` changes much with `dimensions`. Calculate it for the same number:
+
+```bash
+make analyze TABLE=articles COLUMN=embedding DIMS=256
+```
+
+With `psql`, add `-v dims=256`. See [shortened vectors](embedding-models.md#shortened-vectors) before you use it.
 
 The run time increases with the square of the number of rows. Two times more rows need approximately four times more time. See [evaluation.md](evaluation.md) for measurements. `statement_timeout` and a query cancel stop a long calculation.

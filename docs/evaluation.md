@@ -265,6 +265,45 @@ We set `enable_seqscan = off` for this plan, because 10,000 rows are few and the
 
 The default settings were selected in early tests on data that is not in this repository. The tests on this page agree that the threshold 0.18 is safe, but they do not show that it is the best value.
 
+## Search results: threshold and partial centring
+
+Measured 2026-12-25 with the parameter `centering`. The defaults did not change.
+
+**On the sample**, in the extension, with 100 searches: see the table in [usage.md](usage.md#search-results-split-into-many-small-clusters). `centering => 0` (raw similarity) with threshold 0.18 put almost all rows into one cluster: ARI 0.04 for 60 rows.
+
+**On other data**, with a Python copy of the algorithm that gave the same clusters as the Rust code on the sample. Data: 20 Newsgroups (2,000 documents, 10 and 20 groups) and Reuters (1,768 documents). ARI, mean of top 60, 100 and 200:
+
+| Settings | Selection data | Other data |
+|---|---|---|
+| default | 0.32 | 0.25 |
+| threshold 0.10 | 0.45 | 0.27 |
+| threshold 0.10, centering 0.75 | 0.52 | 0.30 |
+
+"Selection data" is the sample and 20 Newsgroups with 10 groups. It was used to select the settings. "Other data" is 20 Newsgroups with 20 groups and Reuters. It was not used for tuning, but we saw it during the selection. Only `qwen3-embedding:0.6b` (Q8) has numbers for the other data.
+
+**Broad selections** do not gain reliably. On the four full sets, no value of `centering` was best everywhere. Thus the defaults stay.
+
+These changes did not help: mutual neighbours, local scaling, other edge weights, and merging of small clusters.
+
+**Other similarity measures.** For vectors of length 1, cosine, inner product and euclidean distance give the same order of raw pairs. With thresholds that link the same number of pairs, no measure was clearly better on the sample.
+
+## Threshold and number of dimensions
+
+Measured 2026-12-25 on the sample, with `cosine` in the extension. The spread increases when vectors are shortened. Does a threshold that increases with it give better clusters than the fixed 0.18?
+
+The scaled threshold is `0.18 x spread of N dimensions / spread of all dimensions`. Each value is the mean F-measure of 10 random subsets of 300 rows.
+
+| Model | 64: fixed, scaled | 128: fixed, scaled | 256: fixed, scaled | All dimensions |
+|---|---|---|---|---|
+| `bge-m3` | 0.56, 0.74 | 0.85, 0.86 | 0.93, 0.94 | 0.96 |
+| `qwen3-embedding` | 0.78, 0.83 | 0.88, 0.90 | 0.94, 0.94 | 0.95 |
+| `nomic-embed-text` | 0.84, 0.88 | 0.93, 0.95 | 0.95, 0.96 | 0.97 |
+| `embeddinggemma` | 0.78, 0.79 | 0.93, 0.91 | 0.95, 0.92 | 0.95 |
+
+The gain is large only with 64 dimensions, and no model reaches its result with all dimensions. Thus the extension does not scale the threshold.
+
+These models ran in llama.cpp. `bge-m3` is not in the other tables of this page.
+
 ## Limits
 
 - One public sample with 500 rows and 10 clearly different topics. This is an easy task. Topics that overlap more will give lower values.
