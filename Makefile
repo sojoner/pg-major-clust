@@ -4,6 +4,8 @@ TABLE ?= articles
 COLUMN ?= embedding
 DB ?= majorclust
 DIMS ?=
+# The embeddings of the sample, one file for each model. Delete it to embed again.
+CACHE := sample/.embeddings-$(subst :,_,$(EMBED_MODEL)).tsv
 
 EXEC := docker compose exec -T postgres
 PSQL := $(EXEC) psql -X -q -v ON_ERROR_STOP=1 -U postgres
@@ -19,11 +21,16 @@ up: ## Start PostgreSQL (localhost:5434) and the embedding model server (localho
 install: up ## Compile the extension from the working copy and install it
 	$(EXEC) sh -c 'rm -f "$$(pg_config --pkglibdir)/pg_major_clust.so" && cargo pgrx install --release --pg-config /usr/bin/pg_config'
 
-sample: install ## Embed sample/articles.tsv with EMBED_MODEL load it into the table "articles", check the clusters
-	docker compose exec -T embedder ollama pull $(EMBED_MODEL)
+sample: install $(CACHE) ## Load sample/articles.tsv with embeddings into the table "articles", check the clusters
 	$(PSQL) -d majorclust -f sample/schema.sql
-	python3 sample/embed.py $(EMBED_MODEL) | $(PSQL) -d majorclust -c 'COPY articles FROM STDIN'
+	$(PSQL) -d majorclust -c 'COPY articles FROM STDIN' < $(CACHE)
 	$(PSQL) -d majorclust -f sample/index.sql -f tests/sample.sql
+
+# Embedding takes much longer than the rest of "make sample", so it runs only when the input changes.
+$(CACHE): sample/articles.tsv sample/embed.py | up
+	docker compose exec -T embedder ollama pull $(EMBED_MODEL)
+	python3 sample/embed.py $(EMBED_MODEL) > $@.tmp
+	mv $@.tmp $@
 
 analyze: up ## Report dimensions, spread and thresholds of an embedding column (TABLE, COLUMN, DB, DIMS)
 	$(PSQL) -d $(DB) -v tbl=$(TABLE) -v col=$(COLUMN) $(if $(DIMS),-v dims=$(DIMS)) -f sample/analyze.sql

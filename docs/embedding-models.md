@@ -218,7 +218,7 @@ Measure the spread again also when the content of the table changes much. **[adv
 | Many clusters with one or two rows | The threshold is more than `2 x spread` | Measure the spread. Lower the threshold. |
 | Few large clusters with different topics | The threshold is too low, or the vectors have too few dimensions | Raise the threshold, up to `2 x spread`. Use more dimensions. |
 | One topic is split into several clusters | `max_neighbors` is too low for this group, or the selection has only one topic | Try `max_neighbors => 100`. Select more rows. |
-| A search result of 100 rows gives 15 or more clusters | The function subtracts what all rows share and shows the parts of the topic | For broad topics, use [threshold 0.10 and `centering => 0.75`](usage.md#search-results-split-into-many-small-clusters), or select more rows. |
+| A search result of 100 rows gives 15 or more clusters | The function subtracts what all rows share and shows the parts of the topic | For broad topics, use [threshold 0.10](usage.md#search-results-split-into-many-small-clusters), or select more rows. |
 | Clusters follow the import date and not the topic | Two models, versions or input formats in one column | Calculate all vectors again with one format. |
 | Fewer rows than the `LIMIT` | `hnsw.iterative_scan` is off, or an older pgvector where off is the default | `SET hnsw.iterative_scan = strict_order`, or increase `hnsw.ef_search`. |
 | Two rows always give two clusters | Two different rows are opposite after the mean is subtracted | Use larger selections. The smallest tested selection had 50 rows. |

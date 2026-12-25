@@ -34,13 +34,16 @@ Another machine can give small differences, because the model does not calculate
 ```sql
 majorclust(
     embedding      vector,
-    threshold      float8  DEFAULT NULL,     -- NULL means 0.18, for cosine only
-    max_neighbors  int     DEFAULT 30,
-    similarity     text    DEFAULT 'cosine', -- 'cosine', 'dot', 'euclidean', 'manhattan'
-    centering      float8  DEFAULT 1.0,      -- 0 to 1
-    dimensions     int     DEFAULT NULL      -- NULL means all dimensions
+    threshold      float8  DEFAULT NULL,  -- setting majorclust.threshold, 0.18 for cosine
+    max_neighbors  int     DEFAULT NULL,  -- 30
+    similarity     text    DEFAULT NULL,  -- 'cosine', 'dot', 'euclidean', 'manhattan'
+    centering      float8  DEFAULT NULL,  -- 1.0, from 0 to 1
+    dimensions     int     DEFAULT NULL,  -- all
+    restarts       int     DEFAULT NULL   -- 1, from 1 to 100
 ) OVER (...) RETURNS majorclust_result
 ```
+
+A parameter that you leave out takes the setting `majorclust.<name>`. See [configuration.md](configuration.md).
 
 | Field | Meaning |
 |---|---|
@@ -113,26 +116,37 @@ In your application, replace the inner `SELECT embedding ...` with the embedding
 
 ## Search results split into many small clusters
 
-The rows of a search result are all close to each other. The default settings then often give many clusters with one or two rows. If you want broad topics, use these values:
+The rows of a search result are all close to each other. The default settings then often give many clusters with one or two rows. If you want broad topics, first lower the threshold:
+
+```sql
+majorclust(embedding, 0.10) OVER (ORDER BY page_id)
+```
+
+This was the safer change in our tests. For still broader clusters, you can also subtract only a part of the mean:
 
 ```sql
 majorclust(embedding, 0.10, centering => 0.75) OVER (ORDER BY page_id)
 ```
 
-It subtracts only a part of the mean and links more rows. On 100 searches in the sample (`qwen3-embedding:0.6b`, about 6 to 10 topics in each result):
+Compare it with your data before you use it. On some data it helped much, and on other data it was worse than the default.
+
+On 100 searches in the sample (`qwen3-embedding:0.6b`, about 6 to 10 topics in each result):
 
 | Rows | Settings | Agreement with the labels (ARI) | Purity | Clusters | Clusters of one row |
 |---|---|---|---|---|---|
 | 60 | default | 0.12 | 0.94 | 27.7 | 17.3 |
+| 60 | 0.10 | 0.27 | 0.87 | 8.5 | 0.7 |
 | 60 | 0.10, centering 0.75 | 0.59 | 0.90 | 4.7 | 0 |
 | 100 | default | 0.36 | 0.94 | 22.2 | 8.1 |
+| 100 | 0.10 | 0.79 | 0.88 | 5.6 | 0 |
 | 100 | 0.10, centering 0.75 | 0.86 | 0.88 | 5.1 | 0 |
 | 200 | default | 0.84 | 0.96 | 11.8 | 0.4 |
+| 200 | 0.10 | 0.89 | 0.91 | 7.8 | 0 |
 | 200 | 0.10, centering 0.75 | 0.86 | 0.88 | 7.3 | 0 |
 
 ARI is 1 for a perfect result and near 0 for a random one. Purity is the part of the rows that have the main label of their cluster.
 
-**The cost:** the clusters are broader, and more rows are in a cluster of another topic. You often get fewer clusters than there are topics. On harder public data (news texts), the gain was small: ARI rose by about 0.02 to 0.05. Compare both settings on your data. See [evaluation.md](evaluation.md#search-results-threshold-and-partial-centring).
+**The cost:** the clusters are broader, and more rows are in a cluster of another topic. You often get fewer clusters than there are topics. On harder public data (news texts), the gains were much smaller. See [evaluation.md](evaluation.md#search-results-threshold-and-partial-centring).
 
 ## Name the clusters
 
@@ -477,6 +491,8 @@ ORDER BY n;
 | `similarity` | `'cosine'` | [How two rows are compared](#similarity-centring-and-dimensions) | Seldom. It is not a quality setting. |
 | `centering` | 1.0 | The part of the mean of the selection that is subtracted first | [Search results split too much](#search-results-split-into-many-small-clusters). 0 compares the raw vectors. |
 | `dimensions` | all | Uses only the first N values of each vector | For speed, with a model that permits shortened vectors. |
+| `restarts` | 1 | Tries this many visit orders and keeps the densest result | [For results that depend less on the row order](#restarts). Try 10. |
+| `majorclust.threads` | 4 | Threads for a partition of 1000 rows or more, not more than the CPUs. The result does not depend on it. | [Speed](#speed). |
 | `majorclust.max_rows` | 10000 | A larger partition causes an error before the calculation. The maximum is 100000. | Increase it only for a planned large selection. |
 
 With the default settings, the threshold is not the raw cosine similarity. The function subtracts the mean of the selection first, so a value such as 0.7 is much too high.
@@ -488,6 +504,24 @@ SELECT majorclust(embedding, threshold => 0.2, max_neighbors => 50) OVER (ORDER 
 
 SET majorclust.max_rows = 20000;   -- for this session
 ```
+
+### Restarts
+
+MajorClust visits the rows one after the other. The result depends on this order, and some orders are better than others. With `restarts => 10`, the function tries 10 orders and keeps the result with the highest [expected density](how-it-works.md#restarts). It is still repeatable.
+
+```sql
+SELECT majorclust(embedding, restarts => 10) OVER (ORDER BY page_id) FROM articles;
+```
+
+On the sample and two news data sets, with four models and 20 row orders for each case:
+
+| `restarts` | Mean agreement with the labels (ARI) | Spread between row orders (SD) | Worst row order |
+|---|---|---|---|
+| 1 | 0.52 | 0.036 | 0.45 |
+| 10 | 0.55 | 0.025 | 0.50 |
+| 30 | 0.55 | 0.022 | 0.52 |
+
+The average gain is small, and on large news selections it is near zero. The similarity of the pairs is calculated only one time, so the restarts are cheap for small selections.
 
 ### Similarity, centring and dimensions
 
@@ -529,5 +563,23 @@ make analyze TABLE=articles COLUMN=embedding DIMS=256
 ```
 
 With `psql`, add `-v dims=256`. See [shortened vectors](embedding-models.md#shortened-vectors) before you use it.
+
+### Speed
+
+The run time is mainly the comparison of all pairs of rows. Selections of 1000 rows or more use `majorclust.threads` threads:
+
+```sql
+SET majorclust.threads = 8;                        -- for this session
+ALTER DATABASE mydb SET majorclust.threads = 8;    -- for one database
+```
+
+| Rows, 1024 dimensions | 1 thread | 4 threads | 8 threads |
+|---|---|---|---|
+| 2,000 | 0.20 s | 0.06 s | 0.05 s |
+| 10,000 | 4.8 s | 1.4 s | 1.1 s |
+
+Measured on an Apple M1 (4 fast and 4 slow cores), the algorithm alone without PostgreSQL. The threads are not PostgreSQL parallel workers, so `max_parallel_workers` does not limit them. On a server with many connections, use a low value.
+
+**No index makes `majorclust()` faster.** It compares the rows that your query selects, and an index finds rows in the full table. An index helps the query below it, for example an HNSW index for the vector search.
 
 The run time increases with the square of the number of rows. Two times more rows need approximately four times more time. See [evaluation.md](evaluation.md) for measurements. `statement_timeout` and a query cancel stop a long calculation.

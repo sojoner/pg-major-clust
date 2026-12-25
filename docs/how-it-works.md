@@ -249,6 +249,17 @@ Special cases:
 | Very few rows | Not tested. The smallest selection in the quality tests had 50 rows, and the mean of a small selection says little. |
 | Different dimensions in one partition | Error |
 
+## Restarts
+
+The loop visits the rows in a fixed pseudo-random order. With `restarts => N`, it runs for N different orders on the same graph. The function keeps the result with the highest *expected density* (Stein and Meyer zu Eissen, 2003):
+
+```text
+theta   = ln(weight of all edges) / ln(number of rows)
+density = sum over clusters of  (cluster size / number of rows) x (weight inside) / (cluster size ^ theta)
+```
+
+The sum of the weights inside the clusters cannot be used for this choice, because it is highest for one large cluster.
+
 ## Where to find it in the code
 
 | File | Content |

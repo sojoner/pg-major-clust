@@ -1,8 +1,10 @@
 //! MajorClust (Stein and Busch 2005, section 2.2) on a similarity graph of the rows.
 //! The default similarity is the centred cosine.
 //!
-//! Pure Rust without PostgreSQL calls. Run the tests with:
+//! Pure Rust without PostgreSQL calls and without crates. Run the tests with:
 //! `rustc --edition 2024 --test src/cluster.rs -o /tmp/cluster_test && /tmp/cluster_test`
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Weights are integers, so sums do not depend on the order of the additions.
 const WEIGHT_SCALE: f64 = (1 << 20) as f64;
@@ -10,6 +12,8 @@ const WEIGHT_SCALE: f64 = (1 << 20) as f64;
 const MIN_LENGTH: f64 = 1e-6;
 const MAX_PASSES: usize = 200;
 const BLOCK_ROWS: usize = 32;
+/// Smaller selections take milliseconds, so threads do not help them.
+const MIN_ROWS_FOR_THREADS: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Row {
@@ -49,6 +53,10 @@ pub struct Options {
     pub centering: f64,
     pub threshold: f64,
     pub max_neighbors: usize,
+    /// Number of visit orders to try. The result with the highest expected density wins.
+    pub restarts: usize,
+    /// Threads that compare the pairs. The result does not depend on it.
+    pub threads: usize,
 }
 
 /// Neighbours of each row as `(row, weight)`. Symmetric.
@@ -60,18 +68,21 @@ pub fn cluster(
     mut vectors: Vec<f32>,
     dim: usize,
     options: Options,
-    on_block: impl FnMut(),
+    mut on_block: impl FnMut(),
 ) -> Vec<Row> {
     let identical = prepare(&mut vectors, dim, options);
     let (t, k) = (options.threshold as f32, options.max_neighbors);
+    let threads = if vectors.len() / dim < MIN_ROWS_FOR_THREADS { 1 } else { options.threads };
     let graph = match options.similarity {
-        Similarity::Cosine | Similarity::Dot => neighbors(&vectors, dim, t, k, dot, on_block),
-        Similarity::Euclidean => neighbors(&vectors, dim, t, k, euclidean, on_block),
-        Similarity::Manhattan => neighbors(&vectors, dim, t, k, manhattan, on_block),
+        Similarity::Cosine | Similarity::Dot => {
+            neighbors(&vectors, dim, t, k, dot, threads, &mut on_block)
+        }
+        Similarity::Euclidean => neighbors(&vectors, dim, t, k, euclidean, threads, &mut on_block),
+        Similarity::Manhattan => neighbors(&vectors, dim, t, k, manhattan, threads, &mut on_block),
     };
     let labels = match identical {
         Some(labels) => labels,
-        None => relabel(&graph, &visit_order(graph.len())),
+        None => best_labels(&graph, options.restarts, on_block),
     };
     summarize(&graph, &labels)
 }
@@ -132,34 +143,69 @@ fn normalize(row: &mut [f32], min_length: f64) -> bool {
     true
 }
 
+/// The strongest pairs of each row, the strongest first.
+type Strongest = Vec<Vec<(f32, u32)>>;
+
 /// Compares each pair once. A row keeps its `k` strongest pairs, and an edge
 /// exists if one of the two rows kept it.
+///
+/// With more than one thread, the caller's thread works too, and only it calls
+/// `on_block`. If `on_block` panics, the other threads stop.
 pub fn neighbors(
     vectors: &[f32],
     dim: usize,
     threshold: f32,
     k: usize,
-    similarity_of: impl Fn(&[f32], &[f32]) -> f32,
+    similarity_of: impl Fn(&[f32], &[f32]) -> f32 + Sync,
+    threads: usize,
     mut on_block: impl FnMut(),
 ) -> Graph {
     let n = vectors.len() / dim;
     let row = |i: usize| &vectors[i * dim..(i + 1) * dim];
-    let mut strongest: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n];
-    // Blocks keep both sides of a comparison in the CPU cache.
-    for block_p in (0..n).step_by(BLOCK_ROWS) {
-        for block_q in (block_p..n).step_by(BLOCK_ROWS) {
-            on_block();
-            for p in block_p..(block_p + BLOCK_ROWS).min(n) {
-                for q in block_q.max(p + 1)..(block_q + BLOCK_ROWS).min(n) {
-                    let similarity = similarity_of(row(p), row(q));
-                    if similarity >= threshold {
-                        keep(&mut strongest[p], k, similarity, q as u32);
-                        keep(&mut strongest[q], k, similarity, p as u32);
+    // Each thread takes the next block of rows until none is left.
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let compare = |on_block: &mut dyn FnMut()| {
+        let mut strongest: Strongest = vec![Vec::new(); n];
+        loop {
+            let block_p = next.fetch_add(1, Ordering::Relaxed) * BLOCK_ROWS;
+            if block_p >= n {
+                return strongest;
+            }
+            // Blocks keep both sides of a comparison in the CPU cache.
+            for block_q in (block_p..n).step_by(BLOCK_ROWS) {
+                if stop.load(Ordering::Relaxed) {
+                    return strongest;
+                }
+                on_block();
+                for p in block_p..(block_p + BLOCK_ROWS).min(n) {
+                    for q in block_q.max(p + 1)..(block_q + BLOCK_ROWS).min(n) {
+                        let similarity = similarity_of(row(p), row(q));
+                        if similarity >= threshold {
+                            keep(&mut strongest[p], k, similarity, q as u32);
+                            keep(&mut strongest[q], k, similarity, p as u32);
+                        }
                     }
                 }
             }
         }
-    }
+    };
+    let strongest = std::thread::scope(|scope| {
+        let workers: Vec<_> = with_signals_blocked(|| {
+            (1..threads).map(|_| scope.spawn(|| compare(&mut || {}))).collect()
+        });
+        let guard = StopOnPanic(&stop);
+        let mut strongest = compare(&mut on_block);
+        for worker in workers {
+            // The strongest pairs of the union do not depend on the sequence.
+            let part = worker.join().expect("a majorclust thread failed");
+            for (list, part) in strongest.iter_mut().zip(part) {
+                part.into_iter().for_each(|(similarity, q)| keep(list, k, similarity, q));
+            }
+        }
+        std::mem::forget(guard);
+        strongest
+    });
     let mut graph: Graph = vec![Vec::new(); n];
     for (p, list) in strongest.iter().enumerate() {
         for &(similarity, q) in list {
@@ -173,6 +219,45 @@ pub fn neighbors(
         list.dedup();
     }
     graph
+}
+
+/// Tells the other threads to stop when the caller's thread leaves with a panic.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Runs `spawn` with all signals blocked. New threads keep this mask, so signals
+/// go to the caller's thread only. PostgreSQL requires this.
+#[cfg(unix)]
+fn with_signals_blocked<T>(spawn: impl FnOnce() -> T) -> T {
+    /// Large enough for `sigset_t` on Linux and macOS.
+    #[repr(C, align(8))]
+    struct SignalSet([u8; 128]);
+    unsafe extern "C" {
+        fn sigfillset(set: *mut SignalSet) -> i32;
+        fn pthread_sigmask(how: i32, set: *const SignalSet, old: *mut SignalSet) -> i32;
+    }
+    const SIG_BLOCK: i32 = if cfg!(target_os = "linux") { 0 } else { 1 };
+    const SIG_SETMASK: i32 = if cfg!(target_os = "linux") { 2 } else { 3 };
+    let (mut all, mut old) = (SignalSet([0; 128]), SignalSet([0; 128]));
+    // SAFETY: both sets are large enough and live during the calls.
+    unsafe {
+        sigfillset(&mut all);
+        pthread_sigmask(SIG_BLOCK, &all, &mut old);
+    }
+    let result = spawn();
+    // SAFETY: `old` is the mask from before.
+    unsafe { pthread_sigmask(SIG_SETMASK, &old, std::ptr::null_mut()) };
+    result
+}
+
+#[cfg(not(unix))]
+fn with_signals_blocked<T>(spawn: impl FnOnce() -> T) -> T {
+    spawn()
 }
 
 /// Inserts into a list with the strongest pair first and at most `k` entries.
@@ -230,9 +315,61 @@ fn manhattan(a: &[f32], b: &[f32]) -> f32 {
     1.0 / (1.0 + sum_in_lanes(a, b, |a, b| (a - b).abs()))
 }
 
+/// Runs `relabel` with `restarts` visit orders and keeps the densest result.
+/// In a tie the earlier order wins, so one restart is the first of many.
+fn best_labels(graph: &Graph, restarts: usize, mut on_block: impl FnMut()) -> Vec<u32> {
+    let mut best = relabel(graph, &visit_order(graph.len(), 0));
+    if restarts > 1 {
+        let mut density = expected_density(graph, &best);
+        for seed in 1..restarts {
+            on_block();
+            let labels = relabel(graph, &visit_order(graph.len(), seed as u64));
+            let d = expected_density(graph, &labels);
+            if d > density {
+                (best, density) = (labels, d);
+            }
+        }
+    }
+    best
+}
+
+/// Expected density (Stein and Meyer zu Eissen 2003): the sum over the clusters of
+/// `size / n * weight inside / size^theta`, with `n^theta` = weight of the graph.
+/// Unlike the weight inside the clusters, it is not highest for one large cluster.
+fn expected_density(graph: &Graph, labels: &[u32]) -> f64 {
+    let n = graph.len();
+    let mut size = vec![0u32; n];
+    let mut inside = vec![0i64; n];
+    let mut total = 0i64;
+    for (edges, &label) in graph.iter().zip(labels) {
+        size[label as usize] += 1;
+        for &(p, weight) in edges {
+            total += weight;
+            if labels[p as usize] == label {
+                inside[label as usize] += weight;
+            }
+        }
+    }
+    // Each edge is in two lists.
+    let total = total as f64 / (2.0 * WEIGHT_SCALE);
+    if n < 2 || total <= 1.0 {
+        return 0.0;
+    }
+    let theta = total.ln() / (n as f64).ln();
+    size.iter()
+        .zip(&inside)
+        .filter(|&(&size, _)| size > 0)
+        .map(|(&size, &weight)| {
+            let size = size as f64;
+            size / n as f64 * (weight as f64 / (2.0 * WEIGHT_SCALE)) / size.powf(theta)
+        })
+        .sum()
+}
+
 /// A fixed pseudo-random order (Fisher-Yates shuffle with SplitMix64).
-pub fn visit_order(n: usize) -> Vec<u32> {
-    let mut state = 0u64;
+/// Each `seed` gives another order.
+pub fn visit_order(n: usize, seed: u64) -> Vec<u32> {
+    let mut state = seed.wrapping_mul(0xd1b54a32d192ed03);
     let mut order: Vec<u32> = (0..n as u32).collect();
     for i in (1..n).rev() {
         state = state.wrapping_add(0x9e3779b97f4a7c15);
@@ -338,6 +475,8 @@ mod tests {
         centering: 1.0,
         threshold: 0.18,
         max_neighbors: 30,
+        restarts: 1,
+        threads: 1,
     };
 
     fn run_with(vectors: &[f32], dim: usize, options: Options) -> Vec<i32> {
@@ -449,13 +588,45 @@ mod tests {
                 all
             })
             .collect();
-        let graph = neighbors(&vectors, 5, 0.2, 4, dot, || {});
+        let graph = neighbors(&vectors, 5, 0.2, 4, dot, 1, || {});
         for p in 0..70 {
             let found: Vec<usize> = graph[p].iter().map(|e| e.0 as usize).collect();
             let expected: Vec<usize> =
                 (0..70).filter(|&q| kept[p].contains(&q) || kept[q].contains(&p)).collect();
             assert_eq!(found, expected, "row {p}");
         }
+    }
+
+    #[test]
+    fn expected_density_prefers_the_groups() {
+        // Two complete groups of 6 rows with one weak bridge.
+        let w = |x: f64| (x * WEIGHT_SCALE) as i64;
+        let mut graph: Graph = vec![Vec::new(); 12];
+        let mut pairs: Vec<(usize, usize, f64)> = (0..12)
+            .flat_map(|p| (p + 1..12).map(move |q| (p, q, 0.9)))
+            .filter(|&(p, q, _)| (p < 6) == (q < 6))
+            .collect();
+        pairs.push((5, 6, 0.1));
+        for (p, q, x) in pairs {
+            graph[p].push((q as u32, w(x)));
+            graph[q].push((p as u32, w(x)));
+        }
+        let groups = expected_density(&graph, &[0, 0, 0, 0, 0, 0, 6, 6, 6, 6, 6, 6]);
+        assert!(groups > expected_density(&graph, &[0; 12]));
+        assert!(groups > expected_density(&graph, &(0..12).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn restarts_never_lower_the_density() {
+        let mut vectors: Vec<f32> =
+            (0..200 * 6).map(|i| ((i * i * 7 + i * 3) % 17) as f32 - 8.0).collect();
+        prepare(&mut vectors, 6, DEFAULTS);
+        let graph = neighbors(&vectors, 6, 0.18, 8, dot, 1, || {});
+        let one = expected_density(&graph, &best_labels(&graph, 1, || {}));
+        let many = best_labels(&graph, 20, || {});
+        assert!(expected_density(&graph, &many) >= one);
+        assert_eq!(many, best_labels(&graph, 20, || {}));
+        assert_ne!(visit_order(200, 0), visit_order(200, 1));
     }
 
     #[test]
@@ -520,6 +691,24 @@ mod tests {
             assert_eq!(euclidean(&a, &b), 1.0 / (1.0 + (n as f32).sqrt()));
             assert_eq!(manhattan(&a, &b), 1.0 / (1.0 + n as f32));
         }
+    }
+
+    #[test]
+    fn threads_do_not_change_the_graph() {
+        // Many similarities are equal, so the tie rule matters.
+        let mut vectors: Vec<f32> =
+            (0..1500 * 5).map(|i| ((i * i * 7 + i) % 11) as f32 - 5.0).collect();
+        prepare(&mut vectors, 5, DEFAULTS);
+        let one = neighbors(&vectors, 5, 0.2, 7, dot, 1, || {});
+        for threads in [2, 3, 8] {
+            assert!(neighbors(&vectors, 5, 0.2, 7, dot, threads, || {}) == one, "{threads}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "cancelled")]
+    fn a_cancel_stops_all_threads() {
+        neighbors(&vec![1.0; 4000], 1, 0.5, 3, dot, 4, || panic!("cancelled"));
     }
 
     #[test]

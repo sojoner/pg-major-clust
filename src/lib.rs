@@ -1,4 +1,4 @@
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::mem::size_of;
 use std::ptr::null_mut;
 
@@ -14,6 +14,17 @@ use cluster::{Options, Row, Similarity};
 pgrx::pg_module_magic!();
 
 static MAX_ROWS: GucSetting<i32> = GucSetting::<i32>::new(10_000);
+static THREADS: GucSetting<i32> = GucSetting::<i32>::new(4);
+// Each of these applies when a call leaves out the parameter of the same name.
+static SIMILARITY: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"cosine"));
+/// 0 means the default of the similarity.
+static THRESHOLD: GucSetting<f64> = GucSetting::<f64>::new(0.0);
+static MAX_NEIGHBORS: GucSetting<i32> = GucSetting::<i32>::new(30);
+static CENTERING: GucSetting<f64> = GucSetting::<f64>::new(1.0);
+/// 0 means all dimensions.
+static DIMENSIONS: GucSetting<i32> = GucSetting::<i32>::new(0);
+static RESTARTS: GucSetting<i32> = GucSetting::<i32>::new(1);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
@@ -27,6 +38,69 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::default(),
     );
+    GucRegistry::define_int_guc(
+        c"majorclust.threads",
+        c"Threads for one majorclust() call with 1000 rows or more.",
+        c"Not more than the number of CPUs are used. The result does not depend on it.",
+        &THREADS,
+        1,
+        64,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"majorclust.similarity",
+        c"Default of the parameter similarity: cosine, dot, euclidean or manhattan.",
+        c"",
+        &SIMILARITY,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    define_float(
+        c"majorclust.threshold",
+        c"Default of the parameter threshold. 0 means 0.18, for cosine only.",
+        &THRESHOLD,
+        1e9,
+    );
+    define_int(
+        c"majorclust.max_neighbors",
+        c"Default of the parameter max_neighbors.",
+        &MAX_NEIGHBORS,
+        1,
+        1000,
+    );
+    define_float(c"majorclust.centering", c"Default of the parameter centering.", &CENTERING, 1.0);
+    define_int(
+        c"majorclust.dimensions",
+        c"Default of the parameter dimensions. 0 means all.",
+        &DIMENSIONS,
+        0,
+        16_000,
+    );
+    define_int(c"majorclust.restarts", c"Default of the parameter restarts.", &RESTARTS, 1, 100);
+}
+
+/// A user setting from `min` to `max`.
+fn define_int(
+    name: &'static CStr,
+    description: &'static CStr,
+    setting: &'static GucSetting<i32>,
+    min: i32,
+    max: i32,
+) {
+    let (context, flags) = (GucContext::Userset, GucFlags::default());
+    GucRegistry::define_int_guc(name, description, c"", setting, min, max, context, flags);
+}
+
+/// A user setting from 0 to `max`.
+fn define_float(
+    name: &'static CStr,
+    description: &'static CStr,
+    setting: &'static GucSetting<f64>,
+    max: f64,
+) {
+    let (context, flags) = (GucContext::Userset, GucFlags::default());
+    GucRegistry::define_float_guc(name, description, c"", setting, 0.0, max, context, flags);
 }
 
 extension_sql!(
@@ -41,18 +115,20 @@ CREATE TYPE majorclust_result AS (
     next_attraction  float8
 );
 
+-- A NULL parameter takes the setting majorclust.<name>. Settings make the function STABLE.
 CREATE FUNCTION majorclust(
     embedding      vector,
     threshold      float8 DEFAULT NULL,
-    max_neighbors  int DEFAULT 30,
-    similarity     text DEFAULT 'cosine',
-    centering      float8 DEFAULT 1.0,
-    dimensions     int DEFAULT NULL
+    max_neighbors  int DEFAULT NULL,
+    similarity     text DEFAULT NULL,
+    centering      float8 DEFAULT NULL,
+    dimensions     int DEFAULT NULL,
+    restarts       int DEFAULT NULL
 ) RETURNS majorclust_result
-WINDOW IMMUTABLE PARALLEL SAFE
+WINDOW STABLE PARALLEL SAFE
 LANGUAGE c AS 'MODULE_PATHNAME', 'majorclust';
 
-COMMENT ON FUNCTION majorclust(vector, float8, int, text, float8, int) IS
+COMMENT ON FUNCTION majorclust(vector, float8, int, text, float8, int, int) IS
     'MajorClust cluster and similarity statistics of each row in the window partition';
 "#,
     name = "majorclust"
@@ -108,7 +184,7 @@ pub unsafe extern "C-unwind" fn majorclust(fcinfo: FunctionCallInfo) -> Datum {
     unsafe {
         let winobj: WindowObject = (*fcinfo).context.cast();
         // The library of this version must not run below the SQL of an older version.
-        if (*fcinfo).nargs != 6 {
+        if (*fcinfo).nargs != 7 {
             invalid(
                 "majorclust: the function in this database is from another version of the extension. Run DROP EXTENSION pg_major_clust, then CREATE EXTENSION pg_major_clust.",
             );
@@ -215,17 +291,20 @@ unsafe fn cluster_partition(winobj: WindowObject, count: usize) -> Vec<Option<Ro
 /// # Safety
 /// `winobj` must be the window object of the current `majorclust` call.
 unsafe fn read_options(winobj: WindowObject) -> (Options, Option<usize>) {
-    // SAFETY: the SQL declaration gives the types of arguments 1 to 5.
-    let (threshold, max_neighbors, similarity, centering, dimensions) = unsafe {
-        let [t, k, s, c, d] = [1, 2, 3, 4, 5].map(|i| argument(winobj, i));
+    // SAFETY: the SQL declaration gives the types of arguments 1 to 6.
+    let (threshold, max_neighbors, similarity, centering, dimensions, restarts) = unsafe {
+        let [t, k, s, c, d, r] = [1, 2, 3, 4, 5, 6].map(|i| argument(winobj, i));
         (
             f64::from_datum(t.0, t.1),
             i32::from_datum(k.0, k.1),
             String::from_datum(s.0, s.1),
             f64::from_datum(c.0, c.1),
             i32::from_datum(d.0, d.1),
+            i32::from_datum(r.0, r.1),
         )
     };
+    let similarity =
+        similarity.or_else(|| SIMILARITY.get().map(|name| name.to_string_lossy().into_owned()));
     let similarity = match similarity.as_deref() {
         Some("cosine") => Similarity::Cosine,
         Some("dot") => Similarity::Dot,
@@ -233,7 +312,7 @@ unsafe fn read_options(winobj: WindowObject) -> (Options, Option<usize>) {
         Some("manhattan") => Similarity::Manhattan,
         _ => invalid("majorclust: similarity must be cosine, dot, euclidean or manhattan"),
     };
-    let threshold = match threshold {
+    let threshold = match threshold.or_else(|| Some(THRESHOLD.get()).filter(|&t| t > 0.0)) {
         Some(t) => t,
         None if similarity == Similarity::Cosine => 0.18,
         None => invalid("majorclust: set a threshold, only cosine has a default"),
@@ -243,20 +322,30 @@ unsafe fn read_options(winobj: WindowObject) -> (Options, Option<usize>) {
     if !(threshold > 0.0 && threshold <= highest) {
         invalid("majorclust: threshold must be more than 0 and at most 1 (no upper limit for dot)");
     }
-    let max_neighbors = max_neighbors
+    let max_neighbors = Some(max_neighbors.unwrap_or_else(|| MAX_NEIGHBORS.get()))
         .filter(|k| (1..=1000).contains(k))
         .unwrap_or_else(|| invalid("majorclust: max_neighbors must be from 1 to 1000"));
-    let centering = centering
+    let centering = Some(centering.unwrap_or_else(|| CENTERING.get()))
         .filter(|c| (0.0..=1.0).contains(c))
         .unwrap_or_else(|| invalid("majorclust: centering must be from 0 to 1"));
-    let dimensions = dimensions.map(|d| {
+    let dimensions = dimensions.or_else(|| Some(DIMENSIONS.get()).filter(|&d| d > 0)).map(|d| {
         usize::try_from(d)
             .ok()
             .filter(|&d| d > 0)
             .unwrap_or_else(|| invalid("majorclust: dimensions must be 1 or more"))
     });
-    let options =
-        Options { similarity, centering, threshold, max_neighbors: max_neighbors as usize };
+    let restarts = Some(restarts.unwrap_or_else(|| RESTARTS.get()))
+        .filter(|r| (1..=100).contains(r))
+        .unwrap_or_else(|| invalid("majorclust: restarts must be from 1 to 100"));
+    let options = Options {
+        similarity,
+        centering,
+        threshold,
+        max_neighbors: max_neighbors as usize,
+        restarts: restarts as usize,
+        threads: std::thread::available_parallelism()
+            .map_or(1, |cpus| cpus.get().min(THREADS.get() as usize)),
+    };
     (options, dimensions)
 }
 

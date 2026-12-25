@@ -32,7 +32,7 @@ The extension has three files:
 | File | Directory |
 |---|---|
 | `pg_major_clust.so` | `pg_config --pkglibdir` |
-| `pg_major_clust.control`, `pg_major_clust--0.0.2.sql` | `extension` below `pg_config --sharedir` |
+| `pg_major_clust.control`, `pg_major_clust--0.0.3.sql` | `extension` below `pg_config --sharedir` |
 
 Select one of these three ways.
 
@@ -132,7 +132,7 @@ WHERE name IN ('vector', 'pg_major_clust');
 ```text
       name      | default_version | installed_version
 ----------------+-----------------+-------------------
- pg_major_clust | 0.0.2           | 0.0.2
+ pg_major_clust | 0.0.3           | 0.0.3
  vector         | 1.0.0           | 1.0.0
 ```
 
@@ -201,7 +201,7 @@ With Docker, start a new container from the new image with the same volume.
 
 ### Upgrade pg_major_clust
 
-There is no upgrade script between alpha versions. Version 0.0.2 changes the parameters of `majorclust`, so create the extension again in each database:
+There is no upgrade script between alpha versions. Versions 0.0.2 and 0.0.3 change the parameters of `majorclust`, so create the extension again in each database:
 
 ```sql
 DROP EXTENSION pg_major_clust;

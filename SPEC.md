@@ -34,11 +34,12 @@ pgvector must already be in the database. The extension does not store vectors.
 ```sql
 majorclust(
     embedding      vector,
-    threshold      float8  DEFAULT NULL,     -- NULL means 0.18, for cosine only
-    max_neighbors  int     DEFAULT 30,
-    similarity     text    DEFAULT 'cosine', -- 'cosine', 'dot', 'euclidean', 'manhattan'
-    centering      float8  DEFAULT 1.0,      -- 0 to 1
-    dimensions     int     DEFAULT NULL      -- NULL means all dimensions
+    threshold      float8  DEFAULT NULL,  -- setting majorclust.threshold, 0.18 for cosine
+    max_neighbors  int     DEFAULT NULL,  -- 30
+    similarity     text    DEFAULT NULL,  -- 'cosine', 'dot', 'euclidean', 'manhattan'
+    centering      float8  DEFAULT NULL,  -- 1.0, from 0 to 1
+    dimensions     int     DEFAULT NULL,  -- all
+    restarts       int     DEFAULT NULL   -- 1, from 1 to 100
 ) OVER (...) RETURNS majorclust_result
 ```
 
@@ -76,6 +77,8 @@ Rules:
 - `threshold` must be more than 0 and at most 1. For `dot` there is no upper limit. `max_neighbors` must be from 1 to 1000.
 - `centering` is from 0 to 1. Step 2 of section 5.1 subtracts this part of the mean. It has no effect on the distances.
 - `dimensions` uses the first N values of each vector. It must be from 1 to the number of dimensions.
+- `restarts` is from 1 to 100. Steps 7 to 9 of section 5.1 run one time for each visit order. The result with the highest expected density wins, and in a tie the earlier order. The first order is the order of `restarts = 1`.
+- A parameter that is NULL or left out takes the setting `majorclust.<name>` (`docs/configuration.md`). The function is therefore `STABLE`.
 - The function reads all parameters from the first row of the partition.
 
 ### 3.2 `majorclust_spread`
@@ -232,13 +235,14 @@ Controls:
 
 - The setting `majorclust.max_rows` has a default of 10,000. A larger partition causes an error before the calculation.
 - The function checks for a query cancel at least one time for each block of rows.
+- `majorclust.threads` has a default of 4. It applies from 1000 rows. Only the thread of the backend calls PostgreSQL, and the other threads have all signals blocked.
 - 10,000 vectors with 1024 dimensions use 39 MB. `work_mem` does not control this memory.
 
 ### Options for larger selections
 
 Add these only when you need them. Do them in this sequence.
 
-1. **Threads.** This gave a factor of 7 with 8 threads. The result stays the same.
+1. **Threads.** Done: `majorclust.threads`.
 2. **Shorter vectors.** Use the first 256 of 1024 dimensions. This was 5 times faster. In an early test, F decreased by 0.04. The model must support shortened vectors.
 3. **Approximate neighbours.** Group the rows first and compare only near groups. This is the only option that removes the quadratic cost. It is not tested.
 
@@ -296,7 +300,7 @@ tests/sample.sql           quality check on the sample
 | 2, done | `majorclust` window function | SQL tests pass in a throwaway container |
 | 3 | `majorclust_spread` (optional: `docs/embedding-models.md` has plain SQL for it) | Same value as that SQL |
 | 4, done | Docker image and local setup | `make lifecycle` passes on PostgreSQL 19 |
-| 5 | Threads | Same labels as step 2 |
+| 5, done | Threads, setting `majorclust.threads` | Same result with 1 and 8 threads |
 
 ## 10. Acceptance tests
 

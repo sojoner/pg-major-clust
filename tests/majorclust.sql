@@ -65,7 +65,11 @@ DO $$ BEGIN
     ASSERT NOT EXISTS (
         (SELECT id, majorclust(embedding, NULL) OVER (ORDER BY id) FROM items)
         EXCEPT
-        (SELECT id, majorclust(embedding, 0.18, 30, 'cosine', 1.0, 16) OVER (ORDER BY id) FROM items)), 'defaults';
+        (SELECT id, majorclust(embedding, 0.18, 30, 'cosine', 1.0, 16, 1) OVER (ORDER BY id) FROM items)), 'defaults';
+    -- Restarts keep the two groups and give the same result each time.
+    ASSERT NOT EXISTS (
+        (SELECT id, majorclust(embedding, max_neighbors => 100, restarts => 20) OVER (ORDER BY id) FROM items)
+        EXCEPT (SELECT id, m FROM result)), 'restarts';
     -- The first 8 dimensions give the same result as vectors of 8 dimensions.
     ASSERT NOT EXISTS (
         (SELECT id, majorclust(embedding, dimensions => 8) OVER (ORDER BY id) FROM items)
@@ -88,10 +92,9 @@ SELECT pg_temp.fails('SELECT majorclust(embedding, 0) OVER () FROM items', '%thr
 SELECT pg_temp.fails('SELECT majorclust(embedding, similarity => ''dot'') OVER () FROM items', '%set a threshold%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, 1.5) OVER () FROM items', '%threshold must%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, similarity => ''l2'') OVER () FROM items', '%similarity must%');
-SELECT pg_temp.fails('SELECT majorclust(embedding, similarity => NULL) OVER () FROM items', '%similarity must%');
-SELECT pg_temp.fails('SELECT majorclust(embedding, centering => NULL) OVER () FROM items', '%centering must%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, centering => 1.1) OVER () FROM items', '%centering must%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, dimensions => 0) OVER () FROM items', '%dimensions must%');
+SELECT pg_temp.fails('SELECT majorclust(embedding, restarts => 0) OVER () FROM items', '%restarts must%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, dimensions => 17) OVER () FROM items', '%vectors have 16%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, ''NaN'') OVER () FROM items', '%threshold must%');
 SELECT pg_temp.fails('SELECT majorclust(embedding, 0.2, 0) OVER () FROM items', '%max_neighbors must%');
@@ -105,5 +108,49 @@ SELECT current_setting('server_version_num')::int >= 190000 AS has_ignore_nulls 
 \if :has_ignore_nulls
 SELECT pg_temp.fails('SELECT majorclust(embedding) IGNORE NULLS OVER () FROM items', '%does not allow RESPECT/IGNORE NULLS%');
 \endif
+
+-- Threads work from 1000 rows. They must not change the result.
+CREATE TEMP TABLE many AS
+SELECT i AS id, (SELECT array_agg((((i * 7919 + d * 104729) % 1009) - 504)::real ORDER BY d)
+                 FROM generate_series(1, 32) d)::vector(32) AS embedding
+FROM generate_series(1, 3000) i;
+SET majorclust.threads = 1;
+CREATE TEMP TABLE one AS SELECT id, majorclust(embedding) OVER (ORDER BY id) AS m FROM many;
+SET majorclust.threads = 8;
+DO $$ BEGIN
+    ASSERT (SELECT sum((m).degree) > 0 FROM one), 'no edges';
+    ASSERT NOT EXISTS (
+        (SELECT id, (majorclust(embedding) OVER (ORDER BY id))::text FROM many) EXCEPT (SELECT id, m::text FROM one)), 'threads';
+END $$;
+RESET majorclust.threads;
+
+-- A setting applies when the call leaves out the parameter. A parameter wins over the setting.
+CREATE FUNCTION pg_temp.clusters(t float8 DEFAULT NULL) RETURNS int LANGUAGE sql AS $$
+    SELECT max((m).cluster_id) FROM (SELECT majorclust(embedding, t) OVER (ORDER BY id) AS m FROM items) c
+$$;
+CREATE TEMP TABLE normal AS SELECT pg_temp.clusters() AS n;
+SET majorclust.threshold = 0.999;
+DO $$ BEGIN
+    ASSERT pg_temp.clusters() > (SELECT n FROM normal), 'setting threshold';
+    ASSERT pg_temp.clusters(0.18) = (SELECT n FROM normal), 'parameter wins';
+END $$;
+RESET majorclust.threshold;
+SET majorclust.similarity = 'dot';
+SELECT pg_temp.fails('SELECT majorclust(embedding) OVER () FROM items', '%set a threshold%');
+SET majorclust.similarity = 'l2';
+SELECT pg_temp.fails('SELECT majorclust(embedding) OVER () FROM items', '%similarity must%');
+RESET majorclust.similarity;
+SET majorclust.dimensions = 17;
+SELECT pg_temp.fails('SELECT majorclust(embedding) OVER () FROM items', '%vectors have 16%');
+RESET majorclust.dimensions;
+DO $$ BEGIN ASSERT pg_temp.clusters() = (SELECT n FROM normal), 'reset'; END $$;
+
+-- Settings on a function hold for its calls only: one configuration for one vector column.
+CREATE FUNCTION pg_temp.strict_clusters() RETURNS int LANGUAGE sql
+    SET majorclust.threshold = 0.999 AS 'SELECT pg_temp.clusters()';
+DO $$ BEGIN
+    ASSERT pg_temp.strict_clusters() > (SELECT n FROM normal), 'function setting';
+    ASSERT pg_temp.clusters() = (SELECT n FROM normal), 'function setting does not stay';
+END $$;
 
 \echo All majorclust tests passed.

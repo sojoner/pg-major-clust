@@ -271,15 +271,20 @@ Measured 2026-12-25 with the parameter `centering`. The defaults did not change.
 
 **On the sample**, in the extension, with 100 searches: see the table in [usage.md](usage.md#search-results-split-into-many-small-clusters). `centering => 0` (raw similarity) with threshold 0.18 put almost all rows into one cluster: ARI 0.04 for 60 rows.
 
-**On other data**, with a Python copy of the algorithm that gave the same clusters as the Rust code on the sample. Data: 20 Newsgroups (2,000 documents, 10 and 20 groups) and Reuters (1,768 documents). ARI, mean of top 60, 100 and 200:
+**On news texts**, with a Python copy of the algorithm that gave the same clusters as the Rust code on the sample. Data: 20 Newsgroups with 20 groups (2,000 documents) and Reuters (1,768 documents). These data were not used for tuning. ARI, mean of top 60, 100 and 200, each with 60 searches:
 
-| Settings | Selection data | Other data |
+| Model | 20 Newsgroups: default, 0.10, 0.10 and 0.75 | Reuters: default, 0.10, 0.10 and 0.75 |
 |---|---|---|
-| default | 0.32 | 0.25 |
-| threshold 0.10 | 0.45 | 0.27 |
-| threshold 0.10, centering 0.75 | 0.52 | 0.30 |
+| `qwen3-embedding` | 0.20, 0.22, 0.21 | 0.29, 0.33, 0.40 |
+| `bge-m3` | 0.18, 0.21, 0.14 | 0.26, 0.32, 0.36 |
+| `nomic-embed-text` | 0.21, 0.21, 0.15 | 0.24, 0.27, 0.29 |
+| `embeddinggemma` | 0.22, 0.26, 0.27 | 0.22, 0.28, 0.36 |
 
-"Selection data" is the sample and 20 Newsgroups with 10 groups. It was used to select the settings. "Other data" is 20 Newsgroups with 20 groups and Reuters. It was not used for tuning, but we saw it during the selection. Only `qwen3-embedding:0.6b` (Q8) has numbers for the other data.
+"0.10 and 0.75" is threshold 0.10 with `centering => 0.75`. The models ran in llama.cpp.
+
+- Threshold 0.10 alone was better or equal in 7 of 8 cases, and 0.01 worse in one.
+- `centering => 0.75` helped on Reuters. On 20 Newsgroups it was worse than the default for two models, and gave about 2 clusters.
+- All values are low. These data are hard for every setting.
 
 **Broad selections** do not gain reliably. On the four full sets, no value of `centering` was best everywhere. Thus the defaults stay.
 
@@ -303,6 +308,27 @@ The scaled threshold is `0.18 x spread of N dimensions / spread of all dimension
 The gain is large only with 64 dimensions, and no model reaches its result with all dimensions. Thus the extension does not scale the threshold.
 
 These models ran in llama.cpp. `bge-m3` is not in the other tables of this page.
+
+## Refinements of the algorithm
+
+Measured 2026-12-25 on the sample, 20 Newsgroups and Reuters with four models, with a Python copy of the graph. Only the change that became `restarts` was also measured with the Rust code. "News" means data that were not used to select the idea, but we saw them.
+
+| Idea | Result | Decision |
+|---|---|---|
+| Split clusters that are not connected | Such clusters almost never occur | Not added |
+| Penalty for large clusters | Full selections better (+0.03), search results worse (-0.04) | Not added |
+| Normalize the edge weights by the degree | Worse | Not added |
+| Louvain (another algorithm) on the same graph | Full selections +0.06, search results equal, far fewer clusters | Not added, it is not MajorClust |
+| Try several visit orders, keep the densest result | See below | Added as `restarts` |
+
+`restarts => 10` against `restarts => 1`, change of ARI with the Rust code and threshold 0.18:
+
+| Data | Full selections | Search results |
+|---|---|---|
+| Sample and 20 Newsgroups, 10 groups | +0.03 | +0.03 |
+| News: 20 Newsgroups, 20 groups, and Reuters | 0.00 | +0.01 |
+
+With threshold 0.10, the gain on the news data was zero. For the effect on stability, see [usage.md](usage.md#restarts).
 
 ## Limits
 
