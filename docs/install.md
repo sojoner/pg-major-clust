@@ -32,7 +32,7 @@ The extension has three files:
 | File | Directory |
 |---|---|
 | `pg_major_clust.so` | `pg_config --pkglibdir` |
-| `pg_major_clust.control`, `pg_major_clust--0.0.3.sql` | `extension` below `pg_config --sharedir` |
+| `pg_major_clust.control`, `pg_major_clust--0.0.4.sql` | `extension` below `pg_config --sharedir` |
 
 Select one of these three ways.
 
@@ -132,7 +132,7 @@ WHERE name IN ('vector', 'pg_major_clust');
 ```text
       name      | default_version | installed_version
 ----------------+-----------------+-------------------
- pg_major_clust | 0.0.3           | 0.0.3
+ pg_major_clust | 0.0.4           | 0.0.4
  vector         | 1.0.0           | 1.0.0
 ```
 

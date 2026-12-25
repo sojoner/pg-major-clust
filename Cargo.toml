@@ -1,6 +1,7 @@
 [package]
 name = "pg_major_clust"
-version = "0.0.3"
+version = "0.0.4"
+license = "Apache-2.0"
 edition = "2024"
 rust-version = "1.99.1"
 publish = false

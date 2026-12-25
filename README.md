@@ -4,7 +4,7 @@ A PostgreSQL extension that clusters the rows of a query by their [pgvector](htt
 It adds one window function, `majorclust()`. Your query selects the rows, for example with a vector search.
 Each row comes back with a cluster ID and similarity statistics. You do not choose the number of clusters.
 
-**Status: alpha (0.0.3).** The function and its result fields can change. There is no upgrade path between alpha versions yet.
+**Status: alpha (0.0.4).** The function and its result fields can change. There is no upgrade path between alpha versions yet.
 
 ```sql
 SELECT title, (m).cluster_id, (m).cluster_size, (m).share
@@ -63,3 +63,9 @@ Add `PG_MAJOR=18` to a command for PostgreSQL 18, and `EMBED_MODEL=<name>` to `m
 `sample/articles.tsv` contains the first 600 characters (or fewer) of 500 Wikipedia articles: page ID, topic, title and text.
 The text is from [Wikipedia](https://en.wikipedia.org) and has the licence [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 `https://en.wikipedia.org/?curid=<page ID>` opens the article and its list of authors.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
+
+The license does not cover the Wikipedia texts in [`sample/articles.tsv`](sample/articles.tsv). They stay under CC BY-SA 4.0, see [Sample data](#sample-data).
