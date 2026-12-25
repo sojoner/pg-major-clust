@@ -14,7 +14,7 @@ This page shows test runs of `majorclust()` in PostgreSQL. All cluster results o
 | Item | Value |
 |---|---|
 | Database | PostgreSQL 19, pgvector 1.0.0, in Docker |
-| Extension | `pg_major_clust` 0.1.0, one thread |
+| Extension | `pg_major_clust` 0.0.1, one thread |
 | Hardware | Intel Core i9-13900HK laptop processor |
 | Models | Ollama 0.40.21, in Docker |
 | Data | [`sample/articles.tsv`](../sample/articles.tsv): the introductions of 500 Wikipedia articles, 50 for each of 10 topics |

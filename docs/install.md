@@ -32,7 +32,7 @@ The extension has three files:
 | File | Directory |
 |---|---|
 | `pg_major_clust.so` | `pg_config --pkglibdir` |
-| `pg_major_clust.control`, `pg_major_clust--0.1.0.sql` | `extension` below `pg_config --sharedir` |
+| `pg_major_clust.control`, `pg_major_clust--0.0.1.sql` | `extension` below `pg_config --sharedir` |
 
 Select one of these three ways.
 
@@ -132,7 +132,7 @@ WHERE name IN ('vector', 'pg_major_clust');
 ```text
       name      | default_version | installed_version
 ----------------+-----------------+-------------------
- pg_major_clust | 0.1.0           | 0.1.0
+ pg_major_clust | 0.0.1           | 0.0.1
  vector         | 1.0.0           | 1.0.0
 ```
 
@@ -201,11 +201,11 @@ With Docker, start a new container from the new image with the same volume.
 
 ### Upgrade pg_major_clust
 
-Version 0.1.0 is the only version, so there is no upgrade script yet:
+Version 0.0.1 is the only version, so there is no upgrade script yet:
 
 ```text
-ALTER EXTENSION pg_major_clust UPDATE TO '0.2.0';
-ERROR:  extension "pg_major_clust" has no update path from version "0.1.0" to version "0.2.0"
+ALTER EXTENSION pg_major_clust UPDATE TO '0.0.2';
+ERROR:  extension "pg_major_clust" has no update path from version "0.0.1" to version "0.0.2"
 ```
 
 ### Upgrade pgvector
