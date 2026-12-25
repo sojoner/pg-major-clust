@@ -16,6 +16,8 @@ for start in range(0, len(rows), BATCH):
     request = urllib.request.Request(URL, body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(request) as response:
         embeddings = json.load(response)["embeddings"]
-    for row, embedding in zip(batch, embeddings, strict=True):
+    if len(embeddings) != len(batch):
+        sys.exit(f"got {len(embeddings)} embeddings for {len(batch)} rows")
+    for row, embedding in zip(batch, embeddings):
         print(row, json.dumps(embedding), sep="\t")
     print(f"embedded {start + len(batch)}/{len(rows)}", file=sys.stderr)

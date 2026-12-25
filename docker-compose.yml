@@ -16,7 +16,7 @@ services:
     volumes:
       - .:/src
       - target:/target
-      - pgdata:/var/lib/postgresql # each PostgreSQL major version has its own subdirectory
+      - pgdata:/var/lib/postgresql
     healthcheck:
       # TCP, because the temporary server of the first start listens on the socket only
       test: pg_isready -q -h 127.0.0.1 -U postgres -d majorclust
@@ -37,4 +37,6 @@ services:
 volumes:
   target:
   pgdata:
+    # One volume for each major version: the image does not start if it finds data of another version.
+    name: pg-major-clust_pgdata${PG_MAJOR:-19}
   models:
