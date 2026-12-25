@@ -19,7 +19,7 @@ FROM (
 ORDER BY (m).cluster_id, (m).attraction DESC;
 ```
 
-The algorithm is MajorClust: Benno Stein and Michael Busch, [Density-based Cluster Algorithms in Low-dimensional and High-dimensional Applications](https://downloads-cf.webis.de/publications/papers/stein_2005c.pdf), 2005.
+The algorithm is MajorClust, by Benno Stein and Oliver Niggemann ([1999](https://doi.org/10.1007/3-540-46784-X_13)). The extension follows the description by Benno Stein and Michael Busch, [Density-based Cluster Algorithms in Low-dimensional and High-dimensional Applications](https://downloads-cf.webis.de/publications/papers/stein_2005c.pdf), 2005. [CREDITS.md](CREDITS.md) lists the sources and the software that the project uses.
 
 ## Start locally
 

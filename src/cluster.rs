@@ -1,4 +1,4 @@
-//! MajorClust (Stein and Busch 2005, section 2.2) on a similarity graph of the rows.
+//! MajorClust (Stein and Niggemann 1999; Stein and Busch 2005, section 2.2) on a similarity graph of the rows.
 //! The default similarity is the centred cosine.
 //!
 //! Pure Rust without PostgreSQL calls and without crates. Run the tests with:
@@ -333,7 +333,7 @@ fn best_labels(graph: &Graph, restarts: usize, mut on_block: impl FnMut()) -> Ve
     best
 }
 
-/// Expected density (Stein and Meyer zu Eissen 2003): the sum over the clusters of
+/// Expected density (Stein, Meyer zu Eissen and Wissbrock 2003), without the node counts: the sum over the clusters of
 /// `size / n * weight inside / size^theta`, with `n^theta` = weight of the graph.
 /// Unlike the weight inside the clusters, it is not highest for one large cluster.
 fn expected_density(graph: &Graph, labels: &[u32]) -> f64 {

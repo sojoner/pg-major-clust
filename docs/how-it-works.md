@@ -16,7 +16,7 @@ Measured quality and run times are in [evaluation.md](evaluation.md).
 
 ## The algorithm
 
-The extension implements MajorClust as described in:
+Benno Stein and Oliver Niggemann introduced MajorClust in [On the Nature of Structure and its Identification](https://doi.org/10.1007/3-540-46784-X_13) (1999). The extension implements it as described in:
 
 > Benno Stein and Michael Busch. **Density-based Cluster Algorithms in Low-dimensional and High-dimensional Applications.** In: Stein, Meyer zu Eißen (Eds.), *Second International Workshop on Text-Based Information Retrieval (TIR 05)*, Fachberichte Informatik, pp. 45–56, University of Koblenz-Landau, 2005. [PDF (Webis)](https://downloads-cf.webis.de/publications/papers/stein_2005c.pdf)
 
@@ -251,12 +251,14 @@ Special cases:
 
 ## Restarts
 
-The loop visits the rows in a fixed pseudo-random order. With `restarts => N`, it runs for N different orders on the same graph. The function keeps the result with the highest *expected density* (Stein and Meyer zu Eissen, 2003):
+The loop visits the rows in a fixed pseudo-random order. With `restarts => N`, it runs for N different orders on the same graph. The function keeps the result with the highest *expected density* (Stein, Meyer zu Eißen and Wißbrock, 2003, see [CREDITS.md](../CREDITS.md)):
 
 ```text
 theta   = ln(weight of all edges) / ln(number of rows)
 density = sum over clusters of  (cluster size / number of rows) x (weight inside) / (cluster size ^ theta)
 ```
+
+The paper also adds the number of rows to each sum of weights: to all edges, and to the inside of each cluster. This extension adds only the edge weights. So its density values are not the values of the paper. We did not measure if the paper's form selects a better result.
 
 The sum of the weights inside the clusters cannot be used for this choice, because it is highest for one large cluster.
 

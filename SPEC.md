@@ -8,7 +8,7 @@ The extension adds one window function to PostgreSQL.
 The function clusters the vectors that a query selects.
 It returns a cluster ID and similarity statistics for each row.
 
-The function uses the MajorClust algorithm (Stein and Busch, 2005, section 2.2).
+The function uses the MajorClust algorithm (Stein and Niggemann, 1999), as described by Stein and Busch (2005, section 2.2). See `CREDITS.md`.
 pgvector must already be in the database. The extension does not store vectors.
 
 ### Out of scope for version 1
